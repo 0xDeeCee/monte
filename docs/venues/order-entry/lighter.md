@@ -74,7 +74,8 @@ Startup, before any order:
 3. Reads transaction nonce (`nextNonce`).
 4. Lists active orders across all markets (`accountActiveOrders`): any order on another market stops startup; cancels this market's orders by index and re-reads.
 5. Reads starting [account position](../../operations/live-strategies.md#position-at-startup).
-6. Opens WebSocket and subscribes to `account_orders` (this market), `account_all_trades`, and `account_tx` using a signed auth token.
+6. Reads recent trades (`trades`) within the recovery lookback window to seed `seen_trades` so reconnect recovery ignores prior-run fills.
+7. Opens WebSocket and subscribes to `account_orders` (this market), `account_all_trades`, and `account_tx` using a signed auth token.
 
 Shutdown:
 

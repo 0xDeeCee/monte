@@ -452,6 +452,12 @@ impl LighterOrders {
         if trade.market_id != Some(self.units.market_index) {
             return Ok(());
         }
+        if trade
+            .trade_id
+            .is_some_and(|id| self.seen_trades.contains(&id))
+        {
+            return Ok(());
+        }
         let account = self.context.account_index;
         let bid = trade.bid_account_id == Some(account);
         let ask = trade.ask_account_id == Some(account);
@@ -485,9 +491,6 @@ impl LighterOrders {
                 trade.raw
             )));
         };
-        if self.seen_trades.contains(&trade_id) {
-            return Ok(());
-        }
         let (client_id, order_id) = match side {
             Side::Buy => (trade.bid_client_id, trade.bid_id),
             Side::Sell => (trade.ask_client_id, trade.ask_id),

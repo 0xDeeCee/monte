@@ -39,7 +39,7 @@ use tokio::time::{Instant, sleep};
 
 /// Trades read back before the oldest open order's submission, for clock
 /// skew between this host and the venue.
-const TRADE_LOOKBACK_MS: u64 = 5_000;
+pub(super) const TRADE_LOOKBACK_MS: u64 = 5_000;
 
 impl Session {
     /// Reconnect and settle every open order. An error ends the session.

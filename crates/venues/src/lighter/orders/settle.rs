@@ -82,6 +82,19 @@ impl LighterOrders {
         Ok(events)
     }
 
+    /// Seed `seen_trades` with trade IDs from before this session so reconnect
+    /// recovery never mistakes a prior run's trade (within `TRADE_LOOKBACK_MS`
+    /// of startup) for an unknown live fill.
+    pub(crate) fn seed_seen_trades(&mut self, trades: &[Value]) {
+        for trade in trades {
+            if trade["market_id"].as_i64() == Some(self.units.market_index)
+                && let Some(trade_id) = trade["trade_id"].as_i64()
+            {
+                self.seen_trades.insert(trade_id);
+            }
+        }
+    }
+
     /// Count trades from the trade history. Ones already counted are skipped.
     pub(crate) fn apply_trades(
         &mut self,

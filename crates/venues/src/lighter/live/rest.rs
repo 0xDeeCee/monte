@@ -240,7 +240,11 @@ impl Rest {
                 .iter()
                 .filter_map(|trade| trade["timestamp"].as_u64())
                 .any(|ms| ms < since_ms);
-            trades.extend(page.iter().cloned());
+            trades.extend(
+                page.iter()
+                    .filter(|trade| trade["timestamp"].as_u64().is_none_or(|ms| ms >= since_ms))
+                    .cloned(),
+            );
             cursor = reply["next_cursor"]
                 .as_str()
                 .filter(|cursor| !cursor.is_empty())

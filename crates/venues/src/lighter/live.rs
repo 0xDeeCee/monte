@@ -3,10 +3,11 @@
 //! Startup checks that the configured instrument and tick fit the market's
 //! definition, that the venue holds this API key's public key, reads the
 //! key's transaction nonce, cancels the orders the account already rests on
-//! the market (see [`crate::resting_at_startup`]), and reads the account's
-//! position. It then opens the websocket and subscribes to the account's
-//! orders on the market (`account_orders`), its trades (`account_all_trades`),
-//! and its transactions' outcomes (`account_tx`).
+//! the market (see [`crate::resting_at_startup`]), reads the account's
+//! position, and reads recent trades to seed `seen_trades`. It then opens the
+//! websocket and subscribes to the account's orders on the market
+//! (`account_orders`), its trades (`account_all_trades`), and its
+//! transactions' outcomes (`account_tx`).
 //!
 //! From then on, the worker signs the strategy's requests into batches (see
 //! [`super::orders`]) and sends them over the WebSocket (`jsonapi/sendtx`,
@@ -217,6 +218,15 @@ fn start(
         orders.set_position(position);
         eprintln!("Lighter: position {}", orders.position_text(position));
         let token = auth.fresh(&mut orders)?;
+        let startup_ms = now_timestamp_ns() / 1_000_000;
+        let prior_trades = rest
+            .trades_since(
+                orders.units().market_index,
+                startup_ms.saturating_sub(recovery::TRADE_LOOKBACK_MS),
+                &token,
+            )
+            .await?;
+        orders.seed_seen_trades(&prior_trades);
         open_session(
             &config.websocket_url,
             &rest,
