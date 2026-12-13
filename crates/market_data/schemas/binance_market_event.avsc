@@ -9,9 +9,9 @@
       "type": {
         "type": "enum",
         "name": "EventType",
-        "symbols": ["Reserved0", "Snapshot", "L2Update", "Trade"]
+        "symbols": ["Reserved0", "Snapshot", "L2Update", "Trade", "Bbo"]
       },
-      "doc": "Valid binary enum codes are Snapshot=1, L2Update=2, Trade=3. Reserved0 is invalid."
+      "doc": "Valid binary enum codes are Snapshot=1, L2Update=2, Trade=3, Bbo=4. Reserved0 is invalid."
     },
     {
       "name": "sequenceNumber",
@@ -28,12 +28,12 @@
       "name": "eventTimestampNs",
       "type": ["null", "long"],
       "default": null,
-      "doc": "Binance `E`, when Binance sent the message, converted from milliseconds to Unix epoch nanoseconds. Absent on the spot book stream, which sends no event time."
+      "doc": "Binance `E`, when Binance sent the message, converted from milliseconds (JSON) or microseconds (Spot SBE) to Unix epoch nanoseconds. Absent on the spot JSON book stream, which sends no event time."
     },
     {
       "name": "timestampNs",
       "type": "long",
-      "doc": "Binance event time converted from milliseconds to Unix epoch nanoseconds when present; otherwise local receive time."
+      "doc": "Binance event/transaction time converted from milliseconds (JSON) or microseconds (Spot SBE) to Unix epoch nanoseconds when present; otherwise local receive time."
     },
     {
       "name": "receivedTimestampNs",
@@ -54,7 +54,7 @@
       "name": "firstUpdateId",
       "type": ["null", "long"],
       "default": null,
-      "doc": "USD-M book stream `U`, the first book update id the snapshot covers."
+      "doc": "Book diff stream `U`, the first book update id the diff covers."
     },
     {
       "name": "previousFinalUpdateId",
@@ -67,6 +67,12 @@
       "type": ["null", "int"],
       "default": null,
       "doc": "Binance's undocumented `st` field, sent on both USD-M streams. Observed always 1."
+    },
+    {
+      "name": "fastDepth",
+      "type": ["null", "boolean"],
+      "default": null,
+      "doc": "True for arbitrated USD-M `@depth@0ms` fast-path diffs; null or false for canonical depth diffs and all other events."
     },
     {
       "name": "payload",
@@ -170,6 +176,16 @@
               "default": null,
               "doc": "Spot `M`, which Binance documents as \"Ignore\". Observed always true."
             }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "BboPayload",
+          "fields": [
+            { "name": "bidPrice", "type": "double" },
+            { "name": "bidSize", "type": "double" },
+            { "name": "askPrice", "type": "double" },
+            { "name": "askSize", "type": "double" }
           ]
         }
       ],

@@ -5,6 +5,7 @@
 //! so exchange parsing and book reconstruction stay consistent.
 
 mod binance;
+pub(crate) mod binance_book;
 mod bitget;
 mod bybit;
 mod cdc;

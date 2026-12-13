@@ -61,6 +61,35 @@ impl LocalBook {
     pub(crate) fn best_ask(&self) -> Option<f64> {
         self.asks.keys().next().copied().map(f64::from_bits)
     }
+
+    /// Aggregate quantity at `price` on `side`, or `0.0` when absent.
+    pub(crate) fn size_at(&self, side: Side, price: f64) -> f64 {
+        let map = match side {
+            Side::Buy => &self.bids,
+            Side::Sell => &self.asks,
+        };
+        map.get(&price.to_bits()).copied().unwrap_or(0.0)
+    }
+
+    /// Resting prices strictly better than `price` on `side` (bids `> price`
+    /// highest-first, asks `< price` lowest-first).
+    pub(crate) fn levels_better_than(&self, side: Side, price: f64) -> Vec<f64> {
+        use std::ops::Bound;
+        let bits = price.to_bits();
+        match side {
+            Side::Buy => self
+                .bids
+                .range((Bound::Excluded(bits), Bound::Unbounded))
+                .rev()
+                .map(|(k, _)| f64::from_bits(*k))
+                .collect(),
+            Side::Sell => self
+                .asks
+                .range((Bound::Unbounded, Bound::Excluded(bits)))
+                .map(|(k, _)| f64::from_bits(*k))
+                .collect(),
+        }
+    }
 }
 
 fn set_level(side: &mut BTreeMap<u64, f64>, price: f64, size: f64) {

@@ -88,6 +88,11 @@ pub(super) fn with_binance_vars(
             ("BINANCE_BOOK_STREAM", Some("partial")),
             ("BINANCE_DEPTH_LEVELS", None),
             ("BINANCE_DEPTH_INTERVAL", None),
+            ("BINANCE_BOOK_TICKER", None),
+            ("BINANCE_USDM_FAST_DEPTH", None),
+            ("BINANCE_SPOT_SBE", None),
+            ("BINANCE_SBE_API_KEY", None),
+            ("BINANCE_SPOT_SBE_WS_URL", None),
             ("BINANCE_CATEGORY", category),
         ]
         .into_iter()
@@ -362,4 +367,480 @@ fn a_silent_connection_ends_the_recorder() {
         },
     );
 }
+
+#[test]
+fn stream_urls_include_book_ticker_fast_depth_and_spot_sbe_when_configured() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // Default diff mode: Spot has @bookTicker, USD-M has @bookTicker + @depth@0ms.
+    with_binance_vars(
+        &runtime,
+        "binance_streams_default",
+        &[("spot", "BTCUSDT"), ("perp", "BTCUSDT")],
+        ("ws://spot", "ws://usdm"),
+        None,
+        None,
+        &[("BINANCE_BOOK_STREAM", Some("diff"))],
+        |_| {
+            let config = runtime.block_on(Config::from_env()).unwrap();
+            let sym = "BTCUSDT".to_string();
+            let spot_url = config.ws_url_for(BinanceCategory::Spot, [&sym]).unwrap();
+            assert_eq!(
+                spot_url,
+                "ws://spot/stream?streams=btcusdt@depth@100ms/btcusdt@trade/btcusdt@bookTicker"
+            );
+            let usdm_url = config.ws_url_for(BinanceCategory::Usdm, [&sym]).unwrap();
+            assert_eq!(
+                usdm_url,
+                "ws://usdm/stream?streams=btcusdt@depth@100ms/btcusdt@trade/btcusdt@bookTicker/btcusdt@depth@0ms"
+            );
+        },
+    );
+
+    // Explicit opt-out of @bookTicker and @depth@0ms.
+    with_binance_vars(
+        &runtime,
+        "binance_streams_opt_out",
+        &[("perp", "BTCUSDT")],
+        ("ws://spot", "ws://usdm"),
+        Some("perp"),
+        None,
+        &[
+            ("BINANCE_BOOK_STREAM", Some("diff")),
+            ("BINANCE_BOOK_TICKER", Some("false")),
+            ("BINANCE_USDM_FAST_DEPTH", Some("0")),
+        ],
+        |_| {
+            let config = runtime.block_on(Config::from_env()).unwrap();
+            let sym = "BTCUSDT".to_string();
+            let usdm_url = config.ws_url_for(BinanceCategory::Usdm, [&sym]).unwrap();
+            assert_eq!(
+                usdm_url,
+                "ws://usdm/stream?streams=btcusdt@depth@100ms/btcusdt@trade"
+            );
+        },
+    );
+
+    // Spot SBE auto-enables when BINANCE_SBE_API_KEY is set and fails fast if
+    // BINANCE_SPOT_SBE=true without any API key.
+    with_binance_vars(
+        &runtime,
+        "binance_streams_sbe",
+        &[("spot", "BTCUSDT")],
+        ("ws://spot", "ws://usdm"),
+        Some("spot"),
+        None,
+        &[
+            ("BINANCE_BOOK_STREAM", Some("diff")),
+            ("BINANCE_SBE_API_KEY", Some("test-ed25519-key")),
+            ("BINANCE_SPOT_SBE_WS_URL", Some("ws://spot-sbe")),
+        ],
+        |_| {
+            let config = runtime.block_on(Config::from_env()).unwrap();
+            assert!(config.uses_sbe(BinanceCategory::Spot));
+            let sym = "BTCUSDT".to_string();
+            let spot_url = config.ws_url_for(BinanceCategory::Spot, [&sym]).unwrap();
+            assert_eq!(
+                spot_url,
+                "ws://spot-sbe/stream?streams=btcusdt@depth/btcusdt@trade/btcusdt@bestBidAsk"
+            );
+        },
+    );
+    with_binance_vars(
+        &runtime,
+        "binance_streams_sbe_missing_key",
+        &[("spot", "BTCUSDT")],
+        ("ws://spot", "ws://usdm"),
+        Some("spot"),
+        None,
+        &[
+            ("BINANCE_SPOT_SBE", Some("true")),
+            ("BINANCE_SBE_API_KEY", Some("  ")),
+            ("BINANCE_API_KEY", None),
+        ],
+        |_| {
+            let err = runtime.block_on(Config::from_env()).err().expect("missing key");
+            assert!(format!("{err:#}").contains("BINANCE_SBE_API_KEY"), "{err:#}");
+        },
+    );
+
+    // Empty BINANCE_SBE_API_KEY="" must not auto-enable SBE; BINANCE_SPOT_SBE=true
+    // without a key must not fail BINANCE_CATEGORY=perp; uppercase "0MS" must
+    // normalize and avoid duplicate @depth@0ms.
+    with_binance_vars(
+        &runtime,
+        "binance_streams_edge_cases",
+        &[("perp", "BTCUSDT")],
+        ("ws://spot", "ws://usdm"),
+        Some("perp"),
+        None,
+        &[
+            ("BINANCE_BOOK_STREAM", Some("diff")),
+            ("BINANCE_SPOT_SBE", Some("true")),
+            ("BINANCE_SBE_API_KEY", Some("")),
+            ("BINANCE_API_KEY", None),
+            ("BINANCE_DEPTH_INTERVAL", Some(" 0MS ")),
+            ("BINANCE_BOOK_TICKER", Some("")),
+        ],
+        |_| {
+            let config = runtime.block_on(Config::from_env()).unwrap();
+            assert!(!config.uses_sbe(BinanceCategory::Usdm));
+            assert!(config.book_ticker, "empty bool env falls back to default true");
+            let sym = "BTCUSDT".to_string();
+            let usdm_url = config.ws_url_for(BinanceCategory::Usdm, [&sym]).unwrap();
+            assert_eq!(
+                usdm_url,
+                "ws://usdm/stream?streams=btcusdt@depth@0ms/btcusdt@trade/btcusdt@bookTicker"
+            );
+        },
+    );
+}
+
+#[test]
+fn usdm_book_ticker_and_fast_depth_arbitrate_and_survive_fast_gap() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let rest_snapshot = json!({
+        "lastUpdateId": 100,
+        "E": now_ms,
+        "T": now_ms,
+        "bids": [["100.0", "5.0"], ["99.0", "4.0"]],
+        "asks": [["101.0", "6.0"], ["102.0", "7.0"]]
+    });
+    let depth_served = Arc::new(Notify::new());
+    let depth_served_rest = depth_served.clone();
+    let rest_url = runtime.block_on(serve_json(move |target, _| {
+        if target.contains("/depth?") {
+            depth_served_rest.notify_one();
+            (200, rest_snapshot.clone())
+        } else {
+            exchange_info(target)
+        }
+    }));
+
+    // 1. Canonical @depth@100ms bridging snapshot (U=100, u=102)
+    // 2. Contiguous @depth@0ms fast diff (pu=102, u=104) setting 100.5 -> 2.0
+    // 3. Fresh @bookTicker (u=106) overlaying top 100.6 -> 1.5
+    // 4. Gapped @depth@0ms (pu=105 != 104) — must NOT clear book or trigger REST resync
+    // 5. Canonical @depth@100ms catching up (pu=102, u=108)
+    let frames = vec![
+        json!({
+            "stream": "btcusdt@depth@100ms",
+            "data": {
+                "e": "depthUpdate", "E": now_ms, "T": now_ms, "s": "BTCUSDT",
+                "U": 100, "u": 102, "pu": 99,
+                "b": [["100.0", "6.0"]], "a": []
+            }
+        }),
+        json!({
+            "stream": "btcusdt@depth@0ms",
+            "data": {
+                "e": "depthUpdate", "E": now_ms + 5, "T": now_ms + 5, "s": "BTCUSDT",
+                "U": 103, "u": 104, "pu": 102,
+                "b": [["100.5", "2.0"]], "a": []
+            }
+        }),
+        json!({
+            "stream": "btcusdt@bookTicker",
+            "data": {
+                "e": "bookTicker", "u": 106, "E": now_ms + 10, "T": now_ms + 10,
+                "s": "BTCUSDT", "b": "100.6", "B": "1.5", "a": "101.0", "A": "6.0"
+            }
+        }),
+        json!({
+            "stream": "btcusdt@depth@0ms",
+            "data": {
+                "e": "depthUpdate", "E": now_ms + 15, "T": now_ms + 15, "s": "BTCUSDT",
+                "U": 106, "u": 107, "pu": 105,
+                "b": [["99.0", "999.0"]], "a": []
+            }
+        }),
+        json!({
+            "stream": "btcusdt@depth@100ms",
+            "data": {
+                "e": "depthUpdate", "E": now_ms + 100, "T": now_ms + 100, "s": "BTCUSDT",
+                "U": 103, "u": 108, "pu": 102,
+                "b": [["100.5", "0.0"], ["100.6", "1.5"], ["99.0", "10.0"]], "a": []
+            }
+        }),
+    ];
+    let ws_url = runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut iter = frames.into_iter();
+            if let Some(first) = iter.next() {
+                let _ = ws.send(Message::Text(first.to_string().into())).await;
+                // Wait for the recorder's REST snapshot fetch to complete before
+                // sending fast-depth and BBO frames.
+                depth_served.notified().await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            for frame in iter {
+                let _ = ws.send(Message::Text(frame.to_string().into())).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = ws.send(Message::Close(None)).await;
+        });
+        format!("ws://{addr}")
+    });
+    with_binance_vars(
+        &runtime,
+        "binance_usdm_arb",
+        &[("perp", "BTCUSDT")],
+        ("ws://unused", &ws_url),
+        Some("perp"),
+        None,
+        &[
+            ("BINANCE_USDM_REST_URL", Some(&rest_url)),
+            ("BINANCE_BOOK_STREAM", Some("diff")),
+        ],
+        |root| {
+            run_until_done(&runtime, run_from_env).expect_err("closed");
+            let files = segment_files(&root.join("market_data/binance/usdm/events/BTCUSDT"));
+            assert_eq!(files.len(), 1, "{files:?}");
+            let updates = crate::replay::replay_binance_archive_file(
+                &files[0],
+                &monte_core::InstrumentId::from("BINANCE.BTCUSDTP"),
+            )
+            .unwrap();
+            // Verify no empty snapshot (gap) was emitted, @depth@0ms (100.5 -> 2.0)
+            // arrived before @bookTicker (100.6), and gapped @depth@0ms (99.0 -> 999.0)
+            // never reached replay.
+            let mut book = crate::local_book::LocalBook::default();
+            let mut saw_fast_depth_price = false;
+            let mut saw_bbo_price = false;
+            for update in updates {
+                match &update.payload {
+                    monte_engine::MarketDataUpdatePayload::Snapshot(
+                        monte_engine::SnapshotUpdate::BookSnapshot(snap),
+                    ) => {
+                        assert!(
+                            !snap.bids.is_empty(),
+                            "@depth@0ms gap must not emit an empty unseed snapshot"
+                        );
+                        let bids: Vec<_> = snap
+                            .bids
+                            .iter()
+                            .map(|l| Level { price: l.price, size: l.quantity() })
+                            .collect();
+                        let asks: Vec<_> = snap
+                            .asks
+                            .iter()
+                            .map(|l| Level { price: l.price, size: l.quantity() })
+                            .collect();
+                        book.reset(&bids, &asks);
+                    }
+                    monte_engine::MarketDataUpdatePayload::Level(
+                        monte_engine::LevelUpdate::MultiLevelBookUpdate(update),
+                    ) => {
+                        let changes: Vec<_> = update
+                            .updates
+                            .iter()
+                            .map(|u| LevelChange {
+                                side: u.side,
+                                price: u.price,
+                                size: u.qty_after,
+                            })
+                            .collect();
+                        book.apply(&changes);
+                        if book.best_bid() == Some(100.5) && book.size_at(Side::Buy, 100.5) == 2.0 {
+                            assert!(!saw_bbo_price, "@depth@0ms should precede @bookTicker");
+                            saw_fast_depth_price = true;
+                        }
+                        if book.best_bid() == Some(100.6) {
+                            saw_bbo_price = true;
+                        }
+                        assert_ne!(
+                            book.size_at(Side::Buy, 99.0),
+                            999.0,
+                            "gapped @depth@0ms update must be dropped"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                saw_fast_depth_price,
+                "expected @depth@0ms fast diff 100.5 -> 2.0 to reach replay"
+            );
+            assert!(saw_bbo_price, "expected @bookTicker BBO 100.6 to reach replay");
+            assert_eq!(book.best_bid(), Some(100.6));
+            assert_eq!(book.size_at(Side::Buy, 99.0), 10.0);
+        },
+    );
+}
+
+#[test]
+fn spot_sbe_binary_streams_authenticate_record_and_replay() {
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_us = chrono::Utc::now().timestamp_micros();
+    let rest_snapshot = json!({
+        "lastUpdateId": 500,
+        "bids": [["100.0", "5.0"], ["99.0", "4.0"]],
+        "asks": [["101.0", "6.0"]]
+    });
+    let depth_served = Arc::new(Notify::new());
+    let depth_served_rest = depth_served.clone();
+    let rest_url = runtime.block_on(serve_json(move |target, _| {
+        if target.contains("/depth?") {
+            depth_served_rest.notify_one();
+            (200, rest_snapshot.clone())
+        } else {
+            exchange_info(target)
+        }
+    }));
+
+    let bin_frames = vec![
+        sbe::test_encode::encode_depth_diff(
+            now_us,
+            501,
+            502,
+            -2,
+            -2,
+            &[(10_000, 700)],
+            &[],
+            "BTCUSDT",
+        ),
+        sbe::test_encode::encode_best_bid_ask(
+            now_us + 1_000,
+            505,
+            -2,
+            -2,
+            10_050,
+            250,
+            10_100,
+            600,
+            "BTCUSDT",
+        ),
+        sbe::test_encode::encode_trades(
+            now_us + 2_000,
+            now_us + 1_900,
+            -2,
+            -2,
+            &[(77, 10_100, 125, false)],
+            "BTCUSDT",
+        ),
+    ];
+
+    let seen_key: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let seen_key_server = seen_key.clone();
+    let ws_url = runtime.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |req: &Request, resp: Response| {
+                    if let Some(val) = req.headers().get("X-MBX-APIKEY") {
+                        *seen_key_server.lock().unwrap() = val.to_str().ok().map(str::to_owned);
+                    }
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            let mut iter = bin_frames.into_iter();
+            if let Some(first) = iter.next() {
+                let _ = ws.send(Message::Binary(first.into())).await;
+                depth_served.notified().await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            for frame in iter {
+                let _ = ws.send(Message::Binary(frame.into())).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = ws.send(Message::Close(None)).await;
+        });
+        format!("ws://{addr}")
+    });
+
+    with_binance_vars(
+        &runtime,
+        "binance_spot_sbe",
+        &[("spot", "BTCUSDT")],
+        ("ws://unused", "ws://unused"),
+        Some("spot"),
+        None,
+        &[
+            ("BINANCE_SPOT_REST_URL", Some(&rest_url)),
+            ("BINANCE_BOOK_STREAM", Some("diff")),
+            ("BINANCE_SBE_API_KEY", Some("ed25519-sbe-secret-key")),
+            ("BINANCE_SPOT_SBE_WS_URL", Some(&ws_url)),
+        ],
+        |root| {
+            run_until_done(&runtime, run_from_env).expect_err("closed");
+            assert_eq!(
+                seen_key.lock().unwrap().as_deref(),
+                Some("ed25519-sbe-secret-key"),
+                "Spot SBE handshake must send X-MBX-APIKEY"
+            );
+            let files = segment_files(&root.join("market_data/binance/spot/events/BTCUSDT"));
+            assert_eq!(files.len(), 1, "{files:?}");
+            let updates = crate::replay::replay_binance_archive_file(
+                &files[0],
+                &monte_core::InstrumentId::from("BINANCE.BTCUSDT"),
+            )
+            .unwrap();
+            let mut book = crate::local_book::LocalBook::default();
+            let mut saw_trade = false;
+            for update in updates {
+                match &update.payload {
+                    monte_engine::MarketDataUpdatePayload::Snapshot(
+                        monte_engine::SnapshotUpdate::BookSnapshot(snap),
+                    ) => {
+                        let bids: Vec<_> = snap
+                            .bids
+                            .iter()
+                            .map(|l| Level { price: l.price, size: l.quantity() })
+                            .collect();
+                        let asks: Vec<_> = snap
+                            .asks
+                            .iter()
+                            .map(|l| Level { price: l.price, size: l.quantity() })
+                            .collect();
+                        book.reset(&bids, &asks);
+                    }
+                    monte_engine::MarketDataUpdatePayload::Level(
+                        monte_engine::LevelUpdate::MultiLevelBookUpdate(update),
+                    ) => {
+                        let changes: Vec<_> = update
+                            .updates
+                            .iter()
+                            .map(|u| LevelChange {
+                                side: u.side,
+                                price: u.price,
+                                size: u.qty_after,
+                            })
+                            .collect();
+                        book.apply(&changes);
+                    }
+                    monte_engine::MarketDataUpdatePayload::PublicTrade(
+                        monte_engine::PublicTradeUpdate::TradeUpdate(update),
+                    ) => {
+                        assert_eq!(update.price, 101.0);
+                        assert_eq!(update.size, 1.25);
+                        saw_trade = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_trade, "expected SBE trade to archive and replay");
+            assert_eq!(book.best_bid(), Some(100.5));
+            assert_eq!(book.size_at(Side::Buy, 100.5), 2.5);
+            assert_eq!(book.size_at(Side::Buy, 100.0), 7.0);
+        },
+    );
+}
+
 

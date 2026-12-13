@@ -300,13 +300,13 @@ const TRADE_TYPE_BYTES: usize = 24;
 /// An archived `tradeType`, held inline so that reading one allocates
 /// nothing.
 #[derive(Clone, Copy)]
-struct ArchivedTradeType {
+pub(super) struct ArchivedTradeType {
     len: usize,
     bytes: [u8; TRADE_TYPE_BYTES],
 }
 
 impl ArchivedTradeType {
-    fn matches(&self, expected: &str) -> bool {
+    pub(super) fn matches(&self, expected: &str) -> bool {
         self.len == expected.len()
             && self.len <= TRADE_TYPE_BYTES
             && self.bytes[..self.len] == *expected.as_bytes()
@@ -401,32 +401,6 @@ fn event_kind(archive: &LevelArchive, payload: &ArchivedPayload) -> LevelEventKi
             },
         },
     }
-}
-
-/// Replay an archive file as [`load_level_packets`] does, for a recorder's
-/// own round-trip test: what the recorder wrote, read back the way replay
-/// reads it, so a field the two name differently fails here.
-#[cfg(test)]
-pub(super) fn replay_archive_file(
-    archive: &LevelArchive,
-    path: &Path,
-    instrument: &InstrumentId,
-) -> Result<Vec<MarketDataUpdate>> {
-    let mut updates = Vec::new();
-    for record in crate::avro_decode::read_all::<ArchivedRecord>(path)? {
-        updates.extend(
-            LevelEvent {
-                timestamp_ns: record.received_timestamp_ns,
-                venue_timestamp_ns: super::venue_time(
-                    record.timestamp_ns,
-                    record.received_timestamp_ns,
-                ),
-                kind: event_kind(archive, &record.payload),
-            }
-            .into_updates(instrument.clone())?,
-        );
-    }
-    Ok(updates)
 }
 
 fn levels(levels: &[ArchivedLevel]) -> Vec<Level> {

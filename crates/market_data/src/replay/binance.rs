@@ -1,34 +1,39 @@
+use super::binance_book::BinanceBookState;
 use super::continuation::ReplayContinuation;
-use super::level_archive::{LevelArchive, load_level_packets};
-use crate::level_events::{ArchivedTradeSide, BOOK_TRADE_TYPE};
-use monte_core::{InstrumentId, Timestamp};
-use monte_engine::MarketDataPacket;
-#[cfg(test)]
-use monte_engine::MarketDataUpdate;
-use anyhow::Result;
+use super::level_archive::ArchivedTradeType;
+use super::recorded_markets::find_market_dir;
+use super::segments::Segments;
+use super::{ArchivedSide, collect_packets};
+use crate::avro_files::{discover_avro_files, ensure_partition_covers_end};
+use crate::level_events::{BOOK_TRADE_TYPE, Level, LevelChange, is_print};
+use monte_core::{InstrumentId, Side, Timestamp};
+use monte_engine::{MarketDataPacket, MarketDataUpdate};
+use monte_feed::TradeUpdate;
+use anyhow::{Context, Result};
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "profiling")]
-use super::HistoricalReplayProfile;
-use super::recorded_markets::find_market_dir;
+use super::{HistoricalReplayProfile, record_replay_avro_read, replay_profile_start};
 
-const ARCHIVE: LevelArchive = LevelArchive {
-    trade_side: ArchivedTradeSide::Aggressor,
-    // Binance's USD-M `X`, archived as `tradeType`.
-    book_trade_type: Some(BOOK_TRADE_TYPE),
-    // Every partial-depth message is a whole book, and the diff-depth
-    // recorder archives its book every minute.
-    seeds_from_snapshot: true,
-};
+/// How far before the start a seed snapshot is looked for: one 15-minute
+/// segment, which a recorder writing an image every minute always reaches.
+const SEED_LOOKBACK_NS: i64 = 15 * 60 * 1_000_000_000;
 
-/// Replay a Binance archive file through this venue's own archive config,
-/// for the recorder's round-trip test.
+/// Replay a Binance archive file through this venue's own normalizer, for the
+/// recorder's round-trip test.
 #[cfg(test)]
 pub(crate) fn replay_archive_file(
     path: &Path,
     instrument: &InstrumentId,
 ) -> Result<Vec<MarketDataUpdate>> {
-    super::level_archive::replay_archive_file(&ARCHIVE, path, instrument)
+    let mut book_state = BinanceBookState::default();
+    let mut updates = Vec::new();
+    for record in crate::avro_decode::read_all::<ArchivedRecord>(path)? {
+        let event = to_event(&record);
+        updates.extend(event.into_updates(&mut book_state, instrument.clone())?);
+    }
+    Ok(updates)
 }
 
 /// Load packets from a Binance archive under `market_data_root` as replay
@@ -67,19 +72,302 @@ impl BinanceHistoricalSource {
         end_ns: Timestamp,
         require_end_coverage: bool,
         continuation: Option<&mut ReplayContinuation>,
-        #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
+        #[cfg(feature = "profiling")] mut profile: Option<&mut HistoricalReplayProfile>,
     ) -> Result<Vec<MarketDataPacket>> {
-        load_level_packets(
-            &ARCHIVE,
-            &market_dir(market_data_root, instrument)?,
-            instrument,
-            start_ns,
+        let partition_root = market_dir(market_data_root, instrument)?;
+        let start_ns = i64::try_from(start_ns).context("start_ts exceeds i64")?;
+        let end_ns = i64::try_from(end_ns).context("end_ts exceeds i64")?;
+        #[cfg(feature = "profiling")]
+        let avro_start = replay_profile_start(profile.as_deref());
+
+        let continuing = continuation.as_ref().is_some_and(|state| state.initialized);
+        let mut transient_book = BinanceBookState::default();
+        let mut transient_segments = Segments::transient();
+        let (book_state, segments) = match continuation {
+            Some(state) => state.book_and_segments::<BinanceBookState>(),
+            None => (&mut transient_book, &mut transient_segments),
+        };
+        let start_ns = if !continuing {
+            newest_snapshot_ns(&partition_root, segments, start_ns)?.unwrap_or(start_ns)
+        } else {
+            start_ns
+        };
+        let paths = discover_avro_files(&partition_root, start_ns, end_ns)?;
+        if require_end_coverage {
+            ensure_partition_covers_end(&partition_root, &paths, end_ns, instrument.as_str())?;
+        }
+        segments.retain(&paths);
+
+        let mut events = Vec::new();
+        for path in &paths {
+            read_events(segments.rows(path)?, start_ns, end_ns, &mut events);
+        }
+        #[cfg(feature = "profiling")]
+        record_replay_avro_read(profile.as_deref_mut(), avro_start, events.len());
+
+        collect_packets(
+            events,
+            |event| event.timestamp_ns,
             end_ns,
-            require_end_coverage,
-            continuation,
+            |event| event.into_updates(book_state, instrument.clone()),
             #[cfg(feature = "profiling")]
-            profile,
+            profile.as_deref_mut(),
         )
+    }
+}
+
+/// The receive time of the newest archived snapshot at or before `start_ns`,
+/// within [`SEED_LOOKBACK_NS`] of it.
+fn newest_snapshot_ns(
+    partition_root: &Path,
+    segments: &mut Segments,
+    start_ns: i64,
+) -> Result<Option<i64>> {
+    let earliest_ns = start_ns.saturating_sub(SEED_LOOKBACK_NS);
+    for path in discover_avro_files(partition_root, earliest_ns, start_ns.saturating_add(1))?
+        .iter()
+        .rev()
+    {
+        let newest = segments
+            .rows::<ArchivedRecord>(path)?
+            .iter()
+            .filter(|record| {
+                matches!(record.payload, ArchivedPayload::Snapshot { .. })
+                    && (earliest_ns..=start_ns).contains(&record.received_timestamp_ns)
+            })
+            .map(|record| record.received_timestamp_ns)
+            .max();
+        if newest.is_some() {
+            return Ok(newest);
+        }
+    }
+    Ok(None)
+}
+
+struct BinanceReplayEvent {
+    timestamp_ns: i64,
+    venue_timestamp_ns: Option<i64>,
+    source_sequence: Option<i64>,
+    fast_depth: bool,
+    kind: BinanceReplayEventKind,
+}
+
+enum BinanceReplayEventKind {
+    Snapshot {
+        bids: Vec<Level>,
+        asks: Vec<Level>,
+    },
+    L2Update {
+        changes: Vec<LevelChange>,
+    },
+    Trade {
+        side: Side,
+        price: f64,
+        size: f64,
+        book_trade: bool,
+    },
+    Bbo {
+        bid_price: f64,
+        bid_size: f64,
+        ask_price: f64,
+        ask_size: f64,
+    },
+}
+
+impl BinanceReplayEvent {
+    fn into_updates(
+        self,
+        book_state: &mut BinanceBookState,
+        instrument: InstrumentId,
+    ) -> Result<Vec<MarketDataUpdate>> {
+        let timestamp =
+            Timestamp::try_from(self.timestamp_ns).context("market-data timestamp is negative")?;
+        let venue_timestamp_ns = self.venue_timestamp_ns;
+        let mut updates = match self.kind {
+            BinanceReplayEventKind::Snapshot { bids, asks } => book_state.apply_snapshot_replay(
+                timestamp,
+                instrument,
+                self.source_sequence,
+                &bids,
+                &asks,
+            ),
+            BinanceReplayEventKind::L2Update { changes } => {
+                if self.fast_depth {
+                    if let Some(u) = self.source_sequence {
+                        book_state.apply_fast_l2_update_replay(timestamp, instrument, u, &changes)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    book_state.apply_l2_update_replay(
+                        timestamp,
+                        instrument,
+                        self.source_sequence,
+                        &changes,
+                    )
+                }
+            }
+            BinanceReplayEventKind::Bbo {
+                bid_price,
+                bid_size,
+                ask_price,
+                ask_size,
+            } => book_state.apply_bbo_replay(
+                timestamp,
+                instrument,
+                self.source_sequence,
+                bid_price,
+                bid_size,
+                ask_price,
+                ask_size,
+            ),
+            BinanceReplayEventKind::Trade {
+                price,
+                size,
+                book_trade,
+                ..
+            } if !is_print(price, size) || !book_trade => Vec::new(),
+            BinanceReplayEventKind::Trade {
+                side, price, size, ..
+            } => vec![MarketDataUpdate::trade_update(
+                instrument,
+                TradeUpdate::new(timestamp, side, price, size),
+            )],
+        };
+        super::mark_venue_time(&mut updates, venue_timestamp_ns);
+        Ok(updates)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchivedRecord {
+    received_timestamp_ns: i64,
+    timestamp_ns: i64,
+    #[serde(default)]
+    source_sequence: Option<i64>,
+    #[serde(default)]
+    fast_depth: Option<bool>,
+    payload: ArchivedPayload,
+}
+
+/// The Binance Avro payload union, read by branch index in declaration order:
+/// 0 = Snapshot, 1 = L2Update, 2 = Trade, 3 = Bbo (added for `@bookTicker` /
+/// SBE `@bestBidAsk`; older 3-branch archives decode identically).
+#[derive(Deserialize)]
+enum ArchivedPayload {
+    Snapshot {
+        bids: Vec<ArchivedLevel>,
+        asks: Vec<ArchivedLevel>,
+    },
+    L2Update {
+        changes: Vec<ArchivedLevelChange>,
+    },
+    Trade {
+        side: ArchivedSide,
+        price: f64,
+        size: f64,
+        #[serde(rename = "tradeType", default)]
+        trade_type: Option<ArchivedTradeType>,
+    },
+    Bbo {
+        #[serde(rename = "bidPrice")]
+        bid_price: f64,
+        #[serde(rename = "bidSize")]
+        bid_size: f64,
+        #[serde(rename = "askPrice")]
+        ask_price: f64,
+        #[serde(rename = "askSize")]
+        ask_size: f64,
+    },
+}
+
+#[derive(Deserialize)]
+struct ArchivedLevel {
+    price: f64,
+    size: f64,
+}
+
+#[derive(Deserialize)]
+struct ArchivedLevelChange {
+    side: ArchivedSide,
+    price: f64,
+    size: f64,
+}
+
+fn read_events(
+    records: &[ArchivedRecord],
+    start_ns: i64,
+    end_ns: i64,
+    events: &mut Vec<BinanceReplayEvent>,
+) {
+    for record in records {
+        let timestamp_ns = record.received_timestamp_ns;
+        if timestamp_ns < start_ns || timestamp_ns >= end_ns {
+            continue;
+        }
+        events.push(to_event(record));
+    }
+}
+
+fn to_event(record: &ArchivedRecord) -> BinanceReplayEvent {
+    let timestamp_ns = record.received_timestamp_ns;
+    let kind = match &record.payload {
+        ArchivedPayload::Snapshot { bids, asks } => BinanceReplayEventKind::Snapshot {
+            bids: bids
+                .iter()
+                .map(|l| Level {
+                    price: l.price,
+                    size: l.size,
+                })
+                .collect(),
+            asks: asks
+                .iter()
+                .map(|l| Level {
+                    price: l.price,
+                    size: l.size,
+                })
+                .collect(),
+        },
+        ArchivedPayload::L2Update { changes } => BinanceReplayEventKind::L2Update {
+            changes: changes
+                .iter()
+                .map(|c| LevelChange {
+                    side: c.side.into(),
+                    price: c.price,
+                    size: c.size,
+                })
+                .collect(),
+        },
+        ArchivedPayload::Trade {
+            side,
+            price,
+            size,
+            trade_type,
+        } => BinanceReplayEventKind::Trade {
+            side: (*side).into(),
+            price: *price,
+            size: *size,
+            book_trade: trade_type.is_none_or(|kind| kind.matches(BOOK_TRADE_TYPE)),
+        },
+        ArchivedPayload::Bbo {
+            bid_price,
+            bid_size,
+            ask_price,
+            ask_size,
+        } => BinanceReplayEventKind::Bbo {
+            bid_price: *bid_price,
+            bid_size: *bid_size,
+            ask_price: *ask_price,
+            ask_size: *ask_size,
+        },
+    };
+    BinanceReplayEvent {
+        timestamp_ns,
+        venue_timestamp_ns: super::venue_time(record.timestamp_ns, timestamp_ns),
+        source_sequence: record.source_sequence,
+        fast_depth: record.fast_depth.unwrap_or(false),
+        kind,
     }
 }
 

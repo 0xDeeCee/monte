@@ -91,6 +91,10 @@ fn binance_large_diff_stage_cost() {
     };
     let mut book = LocalBook::default();
     book.reset(&side("bids"), &side("asks"));
+    let mut book_state = BinanceBookState::default();
+    let (init_bids, init_asks) = book.image();
+    let _ = book_state.apply_snapshot_live(Some(0), &init_bids, &init_asks);
+    let mut seq = 1i64;
     let header = LiveEnvelopeHeader::for_market(binance::VENUE, "BTCUSDTP", Some("usdm"), "s");
     let fields = LiveEnvelopeFields::new(1, 1, 1).with_source_sequence(Some(1));
     const NAMES: [&str; 8] = [
@@ -121,14 +125,15 @@ fn binance_large_diff_stage_cost() {
             );
             let payload = BinancePayload::L2Update { changes };
             lap(2);
-            let updates = payload.live_updates(ArchivedTradeSide::Aggressor);
-            lap(3);
-            black_box(crate::live_publish::encode_body(&header, fields, &updates));
-            lap(4);
             let BinancePayload::L2Update { changes } = &payload else {
                 unreachable!()
             };
-            book.apply(changes);
+            seq += 1;
+            let updates = book_state.apply_l2_update_live(Some(seq), changes);
+            lap(3);
+            black_box(crate::live_publish::encode_body(&header, fields, &updates));
+            lap(4);
+            black_box(book_state.raw_book_image().0.len());
             lap(5);
             black_box(unknown_fields(envelope.data, DEPTH_FIELDS));
             lap(6);
@@ -153,10 +158,8 @@ fn binance_large_diff_stage_cost() {
             stages[stage].push((now - at).as_nanos());
             at = now;
         };
-        let (bids, asks) = book.image();
-        let payload = BinancePayload::Snapshot { bids, asks };
+        let updates = book_state.minute_image_live();
         lap(0);
-        let updates = payload.live_updates(ArchivedTradeSide::Aggressor);
         lap(1);
         black_box(crate::live_publish::encode_body(&header, fields, &updates));
         lap(2);
