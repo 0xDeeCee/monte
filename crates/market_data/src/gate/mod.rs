@@ -1,11 +1,13 @@
 //! Gate (gate.io) public market-data recorder for Spot and USDT-settled
 //! perpetual futures.
 //!
-//! Each category (`spot` or `perp`) runs on its own WebSocket connection
-//! (`wss://api.gateio.ws/ws/v4/?timeUnit=microsecond` for spot,
-//! `wss://fx-ws.gateio.ws/v4/ws/usdt?timeUnit=microsecond` for USDT perpetuals),
-//! subscribing to `<prefix>.obu` (`ob.<PAIR>.50` at 20 ms cadence) and
-//! `<prefix>.trades`.
+//! Each category (`spot` or `perp`) runs on its own SBE WebSocket connection
+//! (`wss://api.gateio.ws/ws/v4/ws/spot/sbe` for spot,
+//! `wss://fx-ws.gateio.ws/v4/ws/usdt/sbe` for USDT perpetuals), subscribing to
+//! `<prefix>.obu` (`ob.<PAIR>.50` at 20 ms cadence) and `<prefix>.trades`.
+//! Control frames (`subscribe`, `unsubscribe`, `pong`, `error`) arrive as JSON
+//! text; market-data pushes arrive as binary SBE frames (overriding the URL to
+//! a JSON endpoint still works transparently via the text parser).
 //!
 //! A local order book per market verifies OBU `U`/`u` sequence continuity,
 //! resubscribes on a gap to trigger a fresh `full: true` snapshot, and writes a
@@ -13,6 +15,7 @@
 
 mod config;
 mod parse;
+mod sbe;
 #[cfg(test)]
 mod tests;
 
@@ -57,6 +60,16 @@ impl SequencedObuVenue for GateVenue {
 
     fn parse_message(text: &str) -> Result<ParsedMessage> {
         parse::parse_message(text)
+    }
+
+    fn parse_binary(category: &str, bytes: &[u8]) -> Result<ParsedMessage> {
+        let trimmed = bytes.trim_ascii_start();
+        if trimmed.starts_with(b"{\"") {
+            if let Ok(text) = std::str::from_utf8(trimmed) {
+                return parse::parse_message(text);
+            }
+        }
+        sbe::parse_binary(category, bytes)
     }
 
     fn subscribe_messages(

@@ -7,9 +7,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use monte_venues::gate::{self, Category, MarketDefinition, MarketId};
 
 pub(crate) const GATE_DATA_DIR_NAME: &str = "gate";
-pub(crate) const DEFAULT_SPOT_WS_URL: &str = "wss://api.gateio.ws/ws/v4/?timeUnit=microsecond";
-pub(crate) const DEFAULT_PERP_WS_URL: &str =
-    "wss://fx-ws.gateio.ws/v4/ws/usdt?timeUnit=microsecond";
+pub(crate) const DEFAULT_SPOT_WS_URL: &str = "wss://api.gateio.ws/ws/v4/ws/spot/sbe";
+pub(crate) const DEFAULT_PERP_WS_URL: &str = "wss://fx-ws.gateio.ws/v4/ws/usdt/sbe";
 pub(crate) const DEFAULT_OBU_DEPTH: usize = 50;
 
 pub(crate) fn parse_category(value: &str) -> Result<Category> {

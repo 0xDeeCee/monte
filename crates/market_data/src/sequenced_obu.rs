@@ -254,6 +254,11 @@ pub(crate) trait SequencedObuVenue: Send + Sync + 'static {
 
     fn load_config() -> Pin<Box<dyn Future<Output = Result<ObuConfig>> + Send>>;
     fn parse_message(text: &str) -> Result<ParsedMessage<Self::TradeExtra>>;
+    fn parse_binary(_category: &str, bytes: &[u8]) -> Result<ParsedMessage<Self::TradeExtra>> {
+        let text = std::str::from_utf8(bytes)
+            .with_context(|| format!("{} websocket binary message is not UTF-8", Self::LABEL))?;
+        Self::parse_message(text)
+    }
     fn subscribe_messages(
         category: &str,
         obu_depth: &str,
@@ -439,13 +444,12 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
                         last_message = Instant::now();
                         match message.with_context(|| format!("{} websocket error", V::LABEL))? {
                             Message::Text(text) => {
-                                self.handle_text(&text, received_timestamp_ns, &mut heartbeat)?
+                                let parsed = V::parse_message(&text)?;
+                                self.handle_parsed(parsed, received_timestamp_ns, &mut heartbeat)?
                             }
                             Message::Binary(bytes) => {
-                                let text = std::str::from_utf8(&bytes).with_context(|| {
-                                    format!("{} websocket binary message is not UTF-8", V::LABEL)
-                                })?;
-                                self.handle_text(text, received_timestamp_ns, &mut heartbeat)?;
+                                let parsed = V::parse_binary(self.category, &bytes)?;
+                                self.handle_parsed(parsed, received_timestamp_ns, &mut heartbeat)?
                             }
                             Message::Ping(payload) => {
                                 ws.send(Message::Pong(payload))
@@ -566,13 +570,13 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         Ok(())
     }
 
-    fn handle_text(
+    fn handle_parsed(
         &mut self,
-        text: &str,
+        parsed: ParsedMessage<V::TradeExtra>,
         received_timestamp_ns: i64,
         heartbeat: &mut tokio::time::Interval,
     ) -> Result<()> {
-        match V::parse_message(text)? {
+        match parsed {
             ParsedMessage::Welcome { ping_interval_ms } => {
                 if let Some(ms) = ping_interval_ms {
                     let period = Duration::from_millis(ms)
