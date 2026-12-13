@@ -1,0 +1,318 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from dataclasses import asdict, replace
+from decimal import Decimal as D
+from io import StringIO
+import json
+from tempfile import TemporaryDirectory
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from monte.funding_arbitrage.__main__ import encode, init_state, main, restore_funding_history, tick
+from monte.funding_arbitrage.markets import HOUR, Book, Market, _lighter, _risex, order_book
+from monte.funding_arbitrage.observations import EVENT_TYPE, read_observations
+from monte.funding_arbitrage.strategy import Position, Settings, candidates, paper_tick, rank_assets
+from monte.funding_arbitrage.terminal import render_report
+
+
+NOW = 1000
+SETTINGS = Settings(D("1000"))
+
+
+def market(venue, rate, **changes):
+    initial = Market(venue, "BTC", "1", D(100), D(10_000), D(rate), 3600, 1100,
+                     D("0.001"), D(0), D(0), D(0), NOW, D(100))
+    return replace(initial, **changes)
+
+
+def book(bid="99.99", ask="100.01", observed=NOW, size="20"):
+    return Book(D(bid), D(size), D(ask), D(size), observed)
+
+
+class FundingArbitrageTests(unittest.TestCase):
+    def setUp(self):
+        self.long = market("hyperliquid", "-0.0004")
+        self.short = market("risex", "0.0006", size_step=D("0.003"), settlement=1120)
+        self.markets = {m.key: m for m in (self.long, self.short)}
+        self.books = {key: book() for key in self.markets}
+        self.pairs = candidates(rank_assets(self.markets.values()), D("0.1"))
+
+    def open(self, books=None, allow_entry=True, settings=SETTINGS):
+        return paper_tick(None, self.markets, books if books is not None else self.books,
+                          self.pairs, settings, NOW, allow_entry=allow_entry)
+
+    def test_ranks_only_cross_listed_assets_by_combined_dollar_open_interest(self):
+        rows = [market(venue, 0, asset=f"A{n}", oi_usd=D(n) * weight)
+                for n in range(1, 28)
+                for venue, weight in (("hyperliquid", 2), ("risex", 3))]
+        rows.append(market("lighter", 0, asset="A1", oi_usd=D(1000)))
+        rows.append(market("lighter", 0, asset="ONLY", oi_usd=D(1_000_000)))
+        ranked = rank_assets(rows)
+        self.assertEqual(len(ranked), 25)
+        self.assertEqual([(asset, oi) for asset, oi, _ in ranked[:2]], [("A1", D(1005)), ("A27", D(135))])
+        self.assertEqual(ranked[-1][0], "A4")
+
+    def test_compares_hourly_funding_and_places_equal_sized_limit_orders(self):
+        eight_hour = replace(self.short, rate=D("0.0008"), interval=28800)
+        pair, = candidates(rank_assets([self.long, eight_hour]), D("0.1"))
+        self.assertEqual(pair.spread_bps, D(5))
+        position, [event] = self.open()
+        self.assertEqual(position.quantity, D("9.999"))
+        self.assertEqual(event["hourly_spread_bps"], D(10))
+        buy, sell = event["orders"]
+        self.assertEqual((buy["side"], sell["side"]), ("buy", "sell"))
+        self.assertEqual((buy["price"], sell["price"]), (D("100.01"), D("99.99")))
+        self.assertTrue(all(order["order_type"] == "limit" and order["time_in_force"] == "IOC"
+                            and order["quantity"] == position.quantity for order in (buy, sell)))
+
+    def test_uses_twenty_bps_for_midpoints_and_adverse_limit_prices(self):
+        cases = [
+            (book("100.10", "100.13"), book("99.88", "99.89")),  # midpoint gap > 20 bps
+            (book("99.90", "100.20"), book("99.90", "100.20")),  # same mid, poor executable basis
+            (book(observed=984), book()),  # stale book
+            (book(size="0.001"), book()),  # below common step
+        ]
+        for long_book, short_book in cases:
+            with self.subTest(long_book=long_book, short_book=short_book):
+                self.assertEqual(self.open({self.long.key: long_book, self.short.key: short_book}), (None, []))
+        boundary = {self.long.key: book("100.09", "100.10"), self.short.key: book("99.90", "99.91")}
+        self.assertIsNotNone(self.open(boundary)[0])
+        self.assertEqual(self.open(allow_entry=False), (None, []))
+        self.assertEqual(self.open(settings=replace(SETTINGS, expected_hold_hours=D("0.1"))), (None, []))
+
+    def test_entry_allows_positive_carry_that_needs_more_than_one_day_to_cover_costs(self):
+        long = replace(self.long, rate=D(0), taker_bps=D("4.5"))
+        short = replace(self.short, rate=D("0.00007"), taker_bps=D("4.5"))
+        markets = {m.key: m for m in (long, short)}
+        pairs = candidates(rank_assets(markets.values()), SETTINGS.min_hourly_bps)
+        self.assertEqual(
+            paper_tick(None, markets, self.books, pairs, replace(SETTINGS, expected_hold_hours=D(24)), NOW,
+                       allow_entry=True),
+            (None, []),
+        )
+        position, [event] = paper_tick(None, markets, self.books, pairs, SETTINGS, NOW, allow_entry=True)
+        self.assertIsNotNone(position)
+        self.assertEqual(event["type"], "paper_open")
+
+    def test_holds_when_the_spread_converges_after_only_one_settlement(self):
+        position, _ = self.open()
+
+        def update(now, long_settlement, short_settlement, short_rate):
+            long = replace(self.long, rate=D(0), observed=now, settlement=long_settlement)
+            short = replace(self.short, rate=D(short_rate), observed=now, settlement=short_settlement)
+            return {m.key: m for m in (long, short)}, {m.key: book(observed=now) for m in (long, short)}
+
+        markets, books = update(1101, 4700, 1120, "0")
+        position, [event] = paper_tick(position, markets, books, [], SETTINGS, 1101, allow_entry=True)
+        self.assertEqual(event["type"], "paper_funding")
+        self.assertEqual(event["estimated_cashflow_usd"], position.quantity * D("0.04"))
+        self.assertEqual(position.short.funding_events, 0)
+        markets, books = update(1121, 4700, 4720, "0.001")
+        position, [event] = paper_tick(position, markets, books, [], SETTINGS, 1121, allow_entry=True)
+        self.assertEqual(event["venue"], "risex")
+        self.assertEqual(position.short.funding_events, 1)
+        markets, books = update(1122, 4700, 4720, "0")
+        position, events = paper_tick(position, markets, books, [], SETTINGS, 1122, allow_entry=True)
+        self.assertIsNotNone(position)
+        self.assertEqual(events, [])
+
+    def test_funding_exit_requires_a_complete_nonpositive_window_and_no_recovery(self):
+        now = NOW + 25 * HOUR + 21
+        latest = now - 21
+        long = replace(self.long, observed=now, settlement=latest + HOUR, rate=D(0))
+        short = replace(self.short, observed=now, settlement=latest + HOUR + 20, rate=D("-0.0001"))
+        position, _ = self.open()
+        for leg, last, cashflow in ((position.long, latest, D("-0.03")), (position.short, latest + 20, D("0.10"))):
+            leg.funding_events = 24
+            leg.next_settlement = 0
+            leg.recent_funding = {last - hour * HOUR: cashflow for hour in range(24)}
+        position = Position.from_dict(json.loads(encode(asdict(position))))
+
+        def advance(held, short_market):
+            markets = {m.key: m for m in (long, short_market)}
+            books = {key: book(observed=now) for key in markets}
+            return paper_tick(held, markets, books, [], SETTINGS, now, allow_entry=True)
+
+        # $0.07 per hour on roughly $1,000 per leg is around 5% per 30 days.
+        position, events = advance(position, short)
+        self.assertIsNotNone(position)
+        self.assertEqual(events, [])
+
+        position.short.recent_funding = dict.fromkeys(position.short.recent_funding, D("0.01"))
+        gap = min(position.short.recent_funding)
+        position.short.recent_funding.pop(gap)
+        position, events = advance(position, short)
+        self.assertIsNotNone(position)
+        self.assertEqual(events, [])
+
+        position.short.recent_funding[gap] = D("0.01")
+        position, events = advance(position, replace(short, rate=D("0.00007")))
+        self.assertIsNotNone(position)
+        self.assertEqual(events, [])
+
+        position, [event] = advance(position, short)
+        self.assertIsNone(position)
+        self.assertEqual(event["type"], "paper_close")
+        self.assertEqual(event["funding_window_usd"], D("-0.48"))
+        self.assertTrue(all(order["reduce_only"] for order in event["orders"]))
+
+    def test_does_not_credit_a_stale_quote_after_an_outage(self):
+        position, _ = self.open()
+        position.long.quote_time = 800
+        now = 4701
+        updated = replace(self.long, observed=now, settlement=8300)
+        position, [event] = paper_tick(position, {updated.key: updated}, {}, [], SETTINGS, now, allow_entry=False)
+        self.assertEqual(event["type"], "funding_quote_missed")
+        self.assertEqual(event["subsequent_settlements_missed"], 1)
+        self.assertEqual(position.long.missed_events, 2)
+        self.assertEqual(position.long.funding_events, 0)
+        self.assertEqual(position.long.funding_total, 0)
+
+    def test_sqlite_resume_keeps_one_position_and_does_not_duplicate_audit_events(self):
+        with TemporaryDirectory() as directory, ThreadPoolExecutor() as executor, (
+            patch("monte.funding_arbitrage.__main__.markets_for", side_effect=lambda venue: [
+                m for m in self.markets.values() if m.venue == venue
+            ])
+        ), patch("monte.funding_arbitrage.__main__.order_book", return_value=book()), (
+            patch("monte.funding_arbitrage.__main__.time.time", return_value=NOW)
+        ):
+            path = Path(directory) / "paper.sqlite"
+            venues = ("hyperliquid", "risex")
+            db = init_state(path)
+            first = tick(executor, venues, SETTINGS, db)
+            db.close()
+            db = init_state(path)
+            try:
+                resumed = tick(executor, venues, SETTINGS, db)
+                self.assertEqual(first["paper_position"], resumed["paper_position"])
+                self.assertEqual(resumed["paper_events"], [])
+                screen = render_report(resumed)
+                self.assertIn("Open paper trades  |  BTC", screen)
+                self.assertIn("Long   Hyperliquid", screen)
+                self.assertIn("Short  RISEx", screen)
+                self.assertIn("Settlements", screen)
+                self.assertIn("Funding watch | No higher-funding alternative recorded this poll.", screen)
+                self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 1)
+            finally:
+                db.close()
+
+    def test_old_paper_position_restores_its_open_time_and_only_its_own_settlements(self):
+        position, _ = self.open()
+        fields = asdict(position)
+        fields.pop("opened_at")
+        for side in ("long", "short"):
+            fields[side].pop("recent_funding")
+        fields["long"]["funding_total"] = "0.04"
+        position = Position.from_dict(json.loads(encode(fields)))
+        self.assertIsNone(position.opened_at)
+
+        def funding(timestamp):
+            return {"type": "paper_funding", "venue": position.long.venue, "market_id": position.long.market_id,
+                    "settlement": timestamp, "estimated_cashflow_usd": "0.04"}
+
+        db = init_state(":memory:")
+        try:
+            db.executemany("INSERT INTO events (timestamp, data) VALUES (?, ?)", [
+                (900, encode({"type": "paper_open"})),
+                (951, encode(funding(950))),
+                (NOW, encode({"type": "paper_open"})),
+                (1101, encode(funding(1100))),
+            ])
+            restore_funding_history(db, position, cutoff=900)
+        finally:
+            db.close()
+
+        self.assertEqual(position.opened_at, NOW)
+        self.assertEqual(position.long.recent_funding, {1100: D("0.04")})
+        self.assertEqual(position.long.funding_total, D("0.04"))
+
+    def test_logs_a_higher_funding_alternative_without_switching_the_held_pair(self):
+        snapshots = {"hyperliquid": [self.long], "risex": [self.short]}
+        with TemporaryDirectory() as directory, ThreadPoolExecutor() as executor, (
+            patch("monte.funding_arbitrage.__main__.markets_for", side_effect=snapshots.__getitem__)
+        ), patch("monte.funding_arbitrage.__main__.order_book", return_value=book()), (
+            patch("monte.funding_arbitrage.__main__.time.time", return_value=NOW)
+        ):
+            path = Path(directory) / "paper.sqlite"
+            venues = ("hyperliquid", "risex")
+            db = init_state(path)
+            try:
+                first = tick(executor, venues, SETTINGS, db)
+                snapshots["hyperliquid"].append(replace(self.long, asset="ETH", market_id="2", rate=D(0)))
+                snapshots["risex"].append(replace(self.short, asset="ETH", market_id="2", rate=D("0.0016")))
+                second = tick(executor, venues, SETTINGS, db)
+            finally:
+                db.close()
+
+            self.assertEqual(first["paper_position"], second["paper_position"])
+            [event] = second["paper_events"]
+            self.assertEqual(event["type"], EVENT_TYPE)
+            self.assertEqual((event["held_asset"], event["alternative_asset"]), ("BTC", "ETH"))
+            self.assertEqual(event["advantage_bps_per_hour"], D(6))
+            self.assertEqual(event["held_close_pnl_usd"], D("-0.39996"))
+            self.assertIn("Funding watch | ETH long Hyperliquid / short RISEx (+6.000 bps/h vs. held)",
+                          render_report(second))
+
+            [saved] = read_observations(path)
+            self.assertEqual(saved["observed_at"], NOW)
+            output = StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(main(["--review", "--paper", str(path)]), 0)
+            self.assertIn("Recent quoted funding alternatives", output.getvalue())
+            self.assertIn("ETH Hyperliquid/RISEx", output.getvalue())
+            self.assertIn("-0.4000", output.getvalue())
+
+    def test_cli_defaults_to_terminal_table_and_preserves_json_mode(self):
+        markets = {"hyperliquid": [self.long], "risex": [self.short], "lighter": []}
+        with patch("monte.funding_arbitrage.__main__.markets_for", side_effect=markets.__getitem__):
+            screen = StringIO()
+            with redirect_stdout(screen):
+                self.assertEqual(main(["--once"]), 0)
+            self.assertIn("Funding in bps/hour", screen.getvalue())
+            self.assertRegex(screen.getvalue(), r"1 +BTC +20,000 +-4\.000 +\+6\.000 +-")
+            self.assertIn("Paper trading is off.", screen.getvalue())
+
+            output = StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(main(["--once", "--json"]), 0)
+            asset, = json.loads(output.getvalue())["top_assets"]
+            self.assertEqual(asset["asset"], "BTC")
+            self.assertEqual({venue: D(rate) for venue, rate in asset["funding_bps_per_hour"].items()},
+                             {"hyperliquid": D(-4), "risex": D(6)})
+
+    def test_risex_market_and_book_wire_format(self):
+        payload = {
+            "cached_at": str(NOW),
+            "markets": [{
+                "market_id": "1", "config": {"unlocked": True, "step_size": "0.001", "min_order_size": "0.002"},
+                "category": "crypto", "base_asset_symbol": "BTC/USDC", "quote_asset_symbol": "USDC",
+                "mark_price": "100", "open_interest": "123", "current_funding_rate": "-0.0005",
+                "funding_interval": "3600000000000", "next_funding_time": "1100000000000",
+            }],
+        }
+        normalized, = _risex(payload, NOW)
+        self.assertEqual((normalized.asset, normalized.oi_usd, normalized.hourly_rate), ("BTC", D(12300), D("-0.0005")))
+        quote = order_book(normalized, request=lambda *_, **kwargs: {"data": {
+            "bids": [{"price": "99.99", "quantity": "1"}],
+            "asks": [{"price": "100.01", "quantity": "2"}],
+        }})
+        self.assertEqual((quote.bid, quote.ask_size), (D("99.99"), D(2)))
+
+    def test_lighter_selects_its_own_funding_and_uses_hourly_units(self):
+        details = {"order_book_details": [{
+            "symbol": "BTC", "market_id": 1, "status": "active", "market_type": "perp", "mark_price": "100",
+            "index_price": "101", "open_interest": 10, "min_base_amount": "0.001", "min_quote_amount": "10",
+            "size_decimals": 3, "taker_fee": "0",
+        }]}
+        rates = {"funding_rates": [
+            {"market_id": 1, "exchange": "lighter", "rate": "0.000096"},
+            {"market_id": 1, "exchange": "hyperliquid", "rate": "0.000005"},
+        ]}
+        normalized, = _lighter(details, rates, NOW)
+        self.assertEqual(normalized.hourly_rate, D("0.000012"))
+        self.assertEqual(normalized.funding_price, D(101))
+
+
+if __name__ == "__main__":
+    unittest.main()
