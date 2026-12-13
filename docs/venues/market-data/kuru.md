@@ -8,6 +8,9 @@ Retired on-chain order-by-order spot feed for Kuru's first protocol on Monad (`K
 | **Chain & finality** | Monad mainnet (chain 143) · **retired** (no live recording; historical backfills still possible) |
 | **Book** | Full **order-by-order** book; two streams (`incremental` events + 1-minute `snapshot`s) built from the same in-memory book |
 | **Trades vs. book** | **Atomic** — `Trade` carries `remainingSizeRaw` for the maker order; payload `side` is the **taker's** side |
+| **Per-event updates** | Yes — every `OrderCreated` / `FlipOrderCreated` / `FlippedOrderCreated`, `OrderCanceled`, and `Trade` log maps 1:1 to an archived row and normalized update. |
+| **Same-event correlation** | Yes — `(blockNumber, transactionIndex)` / `transactionHash` and `logIndex` identify the same transaction/log in both Avro and normalized `BlockchainAttrs`. |
+| **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Replays on `receivedTimestampNs` when set, else block time (`timestampNs`); snapshots on `snapshotTimestampNs`; `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from archive snapshots only; missed historical ranges can still be backfilled with `kuru_recorder` |
 | **Simulation & trading** | **Refused for trading** (runtime configs reject `Kuru1` and `Kuru`); archived data replays for research/backtesting |

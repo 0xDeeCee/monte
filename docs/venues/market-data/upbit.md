@@ -7,6 +7,9 @@ Live-only top-30 snapshot level-book and trade feed for Upbit spot markets.
 | **Products & IDs** | Spot markets (`UPBIT.BTCKRW`, `UPBIT.BTCUSDT`, `UPBIT.ETHBTC`; defaults to Upbit Korea KRW, BTC, and USDT quotes) |
 | **Book** | Full top-30 aggregate L2 snapshots (`orderbook` `{code}.30`) every ~100 ms on change; **not** depth-capped (`caps_book_depth` is off) |
 | **Trades vs. book** | **Mixed (~54% book first, ~46% trade first)** — local trade book-cleaning is **off** |
+| **Per-event updates** | **No** for book (`orderbook` `{code}.30` sends top-30 snapshots throttled to ~100 ms on change); **Yes** for trades (`trade` emits one message per trade). |
+| **Same-event correlation** | **No** — book rows have `sourceSequence = null`, trades carry `sequential_id`, and no order or match ID links trades to each other or to an `orderbook` snapshot. |
+| **Venue time ⇒ distinct event** | **No** — `orderbook` uses the ~100 ms snapshot `timestamp` while trades use matching-engine `trade_timestamp` (and publish `timestamp` in `eventTimestampNs`), so a trade and the snapshot reflecting it routinely have different timestamps. |
 | **Clock** | Replay on `receivedTimestampNs`; venue `timestamp` / `trade_timestamp` in `timestampNs` and publish `timestamp` in `eventTimestampNs` (`supports_venue_time`: **no**) |
 | **Seeding & backfill** | Seeds on the first `orderbook` snapshot (every message is a full image); **live-only** (no backfill) |
 | **Simulation & trading** | Market-data-only |

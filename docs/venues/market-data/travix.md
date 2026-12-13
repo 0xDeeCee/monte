@@ -7,6 +7,9 @@ Live-only level-book and trade feed for Travix perpetual markets over public Web
 | **Products & IDs** | Perpetuals (`TRAVIX.BTCUSDCP`, `TRAVIX.MONUSDCP`) |
 | **Book** | Venue snapshot on subscribe + strictly sequenced level deltas (`v1_orderbook/<pair_id>`) with `book_epoch` and FNV-1a 64-bit checksum, plus 1-minute full book images; capped at `max_book_depth_bps` (200 bps default) |
 | **Trades vs. book** | **No local cleaning** (`trades_lead_the_book = false`, unmeasured pending live production volume) |
+| **Per-event updates** | **Strictly sequenced book deltas (`sequence == prev + 1`) and per-trade prints** (whether each book `sequence` is 1:1 with a matching-engine event or batched is unmeasured pending live volume). |
+| **Same-event correlation** | **No** — book rows archive `sourceSequence` (`sequence`), `bookEpoch`, and `checksum`, while trade rows set those to `None` and carry `tradeId`; no shared ID links trades to each other or to book deltas. |
+| **Venue time ⇒ distinct event** | **No** — book frames carry no venue timestamp (`timestampNs = receivedTimestampNs`), while trades carry ms `timestamp`. |
 | **Clock** | Replay on `receivedTimestampNs`; book frames have no venue timestamp (`timestampNs = receivedTimestampNs`); trades preserve ms `timestamp`; `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from venue snapshots or 1-minute book images (`feed_waits_for_a_snapshot = true`); **live-only** (no backfill) |
 | **Simulation & trading** | **Signals only** (no simulator queue model until live volume allows measurement) · [Travix Order Entry](../order-entry/travix.md) |

@@ -7,6 +7,9 @@ Live-only full-depth 100 ms book, 10 ms BBO overlay, and public trade feed for E
 | **Products & IDs** | Perpetuals (`EXTENDED.BTCUSDCP`) and spot (`EXTENDED.BTCUSDC`), addressed by native `market` name (`BTC-USD`, `BTCSPOT-USD`); RFQ markets refused |
 | **Book** | Full-depth 100 ms snapshot + deltas (`orderbooks/{market}`) merged with 10 ms BBO snapshots (`orderbooks/{market}?depth=1`) by `ExtendedBookMerger`; capped at `max_book_depth_bps` (200 bps default) |
 | **Trades vs. book** | **No local cleaning** (`trades_lead_the_book: false`; 7 of 9 BTC trades led BBO by 5.6–13.2 ms, 2 trailed by 0.7–3.2 ms) — the Engine does not subtract trades from the book |
+| **Per-event updates** | **No** for book (merges 100 ms full-depth deltas and 10 ms BBO snapshots); **Yes** for trades (`publicTrades` emits per-match prints). |
+| **Same-event correlation** | **No** — `sourceSequence` (`seq`) is independent per stream (`full`, `bbo`, `trades`), and no order, match, or tx ID links streams or groups fills from one sweep. |
+| **Venue time ⇒ distinct event** | **No** — `trades` stamp match time `T` while `bbo` (10 ms) and `full` (100 ms) stamp stream publish time `ts` (and synthetic minute images use receive time), so one match carries distinct timestamps across streams. |
 | **Clock** | Replay on receive time (monotonically clamped across all three sockets, strictly advancing across flushes); venue ms timestamps preserved (`supports_venue_time`: **no**) |
 | **Seeding & backfill** | Waits for a `Snapshot` (subscribe image or 60 s periodic merged-book image); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (level changes, `images: false`, 5 ms book lead) · [Extended Order Entry](../order-entry/extended.md) |

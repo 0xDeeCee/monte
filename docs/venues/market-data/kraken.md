@@ -7,6 +7,9 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
 | **Products & IDs** | Spot pairs (`KRAKEN.BTCUSD`, `KRAKEN.USDCUSD`) |
 | **Book** | CRC32-verified incremental diffs (`book`, depth 1,000) plus synthetic removals for displaced levels and 1-minute verified book images; capped at `max_book_depth_bps` (200 bps default) |
 | **Trades vs. book** | **Trades lead** — the Engine applies each trade to the book on arrival |
+| **Per-event updates** | **Near per-event (not guaranteed 1:1)** for book (`book` sends unthrottled incremental L2 diffs with no sequence numbers); **Aggregated** for trades (average-priced per trade, batched across taker orders in WebSocket frames). |
+| **Same-event correlation** | **No** — book rows have `sourceSequence = null` (Kraken numbers no book messages), trades carry `trade_id`, and no order or match ID links trades to each other or to a book update. |
+| **Venue time ⇒ distinct event** | **No** — `book` and `trade` carry separate channel-level microsecond `timestamp`s (book updates follow trades by ~0.2 ms median, up to 22 ms), and synthetic minute images use `receivedTimestampNs`. |
 | **Clock** | Replay on `receivedTimestampNs`; venue event time preserved in `timestampNs` (`supports_venue_time`: **no**) |
 | **Seeding & backfill** | Seeds from subscribe snapshot and 1-minute book images (live waits for an image, ≤ 60 s; replay ≤ 15 min lookback); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (0 book lead) · [Kraken Order Entry](../order-entry/kraken.md) |

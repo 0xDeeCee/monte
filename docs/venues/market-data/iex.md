@@ -7,6 +7,9 @@ US equities market data on IEX recorded via Databento under venue ID `IEXG` (`IE
 | **Products & IDs** | US equities, namespaced under `IEXG.DBMBP1.<symbol>` (e.g. `IEXG.DBMBP1.SPY`) |
 | **Book** | Top-of-book (`MBP-1`) on IEX TOPS (no L2/L3 depth schema available); not depth-capped |
 | **Trades vs. book** | **No local trade cleaning** — the Engine does not apply trades to the book |
+| **Per-event updates** | **No** — `IEXG.TOPS` (`MBP-1` + `Trades`) emits top-of-book changes and prints only; non-BBO book events produce no updates. |
+| **Same-event correlation** | In archive: **partial** (`flags` / `F_LAST` dropped; `sourceSequence` and `tsEventNs` archived on `Bbo` and `Trade` rows). Downstream (`MarketDataUpdate`): **no** (`sourceSequence` is not exposed; packets group by `tsRecvNs`). |
+| **Venue time ⇒ distinct event** | **Yes** on `tsEventNs` (single IEX matching engine). |
 | **Clock** | Replay on `tsRecvNs` (**Databento's gateway clock**, not our host); `tsEventNs` preserved; `supports_venue_time`: **no** |
 | **Seeding & backfill** | Valid immediately (every book packet is a full top-1 image); **backfillable** via Databento historical API (delayed 10 min / next day `00:00 ET`) |
 | **Simulation & trading** | **Signals only** — no queue model or order-entry adapter (simulation refuses orders on `IEXG.*`) |

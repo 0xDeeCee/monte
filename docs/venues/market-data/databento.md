@@ -7,6 +7,9 @@ Databento's blended US equities feed (`EQUS.MINI`), recorded under venue ID `DB`
 | **Products & IDs** | US equities, namespaced under `DB.EQUSM.<symbol>` (e.g. `DB.EQUSM.SPY`) |
 | **Book** | Top-of-book (`MBP-1`), composite of smaller licensed venues (not Nasdaq or NYSE); not depth-capped |
 | **Trades vs. book** | **No local trade cleaning** — the Engine does not apply trades to the book |
+| **Per-event updates** | **No** — `EQUS.MINI` (`MBP-1` + `Trades`) is a multi-venue composite of top-of-book changes and anonymized prints across smaller US equity venues; non-BBO events are omitted. |
+| **Same-event correlation** | **No** — `flags` / `F_LAST` is dropped, `sourceSequence` is not exposed downstream (packets group by `tsRecvNs`), and constituent venues are anonymized so even equal `tsEventNs` can come from different venues. |
+| **Venue time ⇒ distinct event** | **Yes** on `tsEventNs` (one atomic event on a constituent venue carries one `ts_event`), though `tsEventNs` is **not** monotonic across the blended stream due to cross-venue clock/latency differences. |
 | **Clock** | Replay on `tsRecvNs` (**Databento's gateway clock**, not our host); `tsEventNs` preserved; `supports_venue_time`: **no** |
 | **Seeding & backfill** | Valid immediately (every book packet is a full top-1 image); **backfillable** via Databento historical API |
 | **Simulation & trading** | **Signals only** — no queue model or order-entry adapter (simulation refuses orders on `DB.*`) |

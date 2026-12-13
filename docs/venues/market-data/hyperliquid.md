@@ -7,6 +7,9 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 | **Products & IDs** | Main-dex perps (`HYPERLIQUID.MONUSDCP`), builder-dex perps (`HYPERLIQUID.XYZ.TSLAUSDCP`), and spot (`HYPERLIQUID.HYPEUSDC`) |
 | **Book** | Top 20 aggregate levels/side from `l2` (~540 ms snapshot + diffs, materialized into `L2Book` rows) overlaid with per-block `bbo` (~80–130 ms on BTC); not depth-capped |
 | **Trades vs. book** | **Book leads** (~0.1 ms) — the Engine does not apply trades to the book |
+| **Per-event updates** | **No** — block-based/conflated (`bbo` updates once per block when top changes; `trades` emits per-fill entries per block; `l2` conflates deeper book updates every ~540 ms). |
+| **Same-event correlation** | **Partial** — trades archive `hash` (tx hash; all-zero for TWAP slices) linking fills from one transaction, and `bbo`/`trades` share the block's `time` (`timestampNs`, grouping a block that may contain multiple transactions); no venue sequence or block number links `l2` to `bbo`/`trades`. |
+| **Venue time ⇒ distinct event** | **Yes at block granularity between `bbo` and `trades`** (shared block clock), **No across `l2` vs. `bbo`/`trades`** (`l2` refreshes every ~540 ms, so an event's deeper-book change carries a later `l2` timestamp). |
 | **Clock** | Replay on receive time (segments also cut on it); `supports_venue_time`: **yes** |
 | **Seeding & backfill** | Every `L2Book` row replays as a `BookSnapshot` (complete from first image, no seeding step); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (20 levels/side, book first, 5 ms book lead) · [Hyperliquid Order Entry](../order-entry/hyperliquid.md) *(main-dex perps only)* |

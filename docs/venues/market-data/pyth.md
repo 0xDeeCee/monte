@@ -7,6 +7,9 @@ Aggregate top-of-book price feed from Pyth Pro (formerly Pyth Lazer), venue ID `
 | **Products & IDs** | Cross-asset price feeds (`PYTH.METAL.XAUUSD`, `PYTH.EQUITY.US.SPYUSD`, `PYTH.FX.EURUSD`) |
 | **Book** | Synthetic top-of-book `BookSnapshot` from best bid and ask at nominal quantity `1.0` (default channel `fixed_rate@200ms`); not depth-capped |
 | **Trades vs. book** | **No trades** — Pyth publishes aggregate prices, not prints |
+| **Per-event updates** | **N/A (price-feed aggregator, not a matching engine)** — publishes aggregate quotes on a fixed-rate channel (default `fixed_rate@200ms`), repeating every feed on every tick including carried-forward values. |
+| **Same-event correlation** | **N/A for matching-engine events**; consecutive rows sharing `tsFeedNs` are carried-forward repeats of the same aggregate quote. |
+| **Venue time ⇒ distinct event** | **N/A for matching-engine events**; for aggregate quotes, **No** on `tsUpdateNs` (advances every tick even on carry-forward), **Yes** on non-null `tsFeedNs` (generation time of the aggregate quote). |
 | **Clock** | Replay and live envelopes run on `tsUpdateNs` (Pyth's channel tick clock); `tsFeedNs` is `venue_timestamp_ns`; `tsLocalRecvNs` archived; `supports_venue_time`: **no** |
 | **Seeding & backfill** | Valid on the first fresh quote (no seeding step); **backfillable** from Pyth Pro REST history (`price/range`) |
 | **Simulation & trading** | **Signals only** — not a trading venue; simulation refuses orders on `PYTH.*` |

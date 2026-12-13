@@ -8,6 +8,9 @@ On-chain order-by-order CLOB spot feed for Crystal on Monad mainnet (chain 143),
 | **Chain & finality** | Monad mainnet (chain 143) · `default` records **finalized** blocks (~2 s lag); `proposed` publishes ~0.55 s sooner |
 | **Book** | **Order-by-order** CLOB book (no AMM depth); two streams (`incremental` events + 1-minute `snapshot`s); seed walk bounded to 100 ticks / 100 levels per side |
 | **Trades vs. book** | **Atomic** — each `Fill` arrives as a combined `TradeOrderUpdate::Crystal` with its depth reduction |
+| **Per-event updates** | Yes for CLOB events — each entry in `OrdersUpdated` and each `Fill` log becomes an archived row and normalized update (Crystal AMM activity is not tracked). |
+| **Same-event correlation** | Yes — `(blockNumber, transactionIndex)` / `transactionHash` group a transaction and `(blockNumber, logIndex)` groups entries unpacked from one `OrdersUpdated` log in both Avro and normalized `BlockchainAttrs` (unheld-order fills emit bare `TradeUpdate`s). |
+| **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds by walking on-chain FIFO queues (auto-repairs at window boundaries); **backfillable** with an archive RPC endpoint |
 | **Simulation & trading** | Order-by-order queue model · [Crystal Order Entry](../order-entry/crystal.md) (polls its own logs for fills) |

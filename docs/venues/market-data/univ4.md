@@ -8,6 +8,9 @@ On-chain concentrated-liquidity AMM feed for Uniswap v4 pools across supported E
 | **Chain & finality** | Ethereum (`1`), Monad (`143`), HyperEVM (`999`), Base (`8453`), Arbitrum One (`42161`), Elysium (`99901`) · `default` records **finalized** blocks; `proposed` publishes from proposed blocks |
 | **Book** | **Level** book drawn at replay/live from pool state (1 level/tick out to 500 ticks / ~5% either side, with `CurveRange` per level); two streams (`incremental` + 1-minute `snapshot`s) |
 | **Trades vs. book** | **Same packet** — each `Swap` emits a `TradeUpdate` (swapper's side) followed by a `MultiLevelBookUpdate` |
+| **Per-event updates** | Yes for price/liquidity-moving pool logs — each `Swap`, `ModifyLiquidity`, and `ProtocolFeeUpdated` archives 1:1 and emits updates when touching the ±500-tick window (`Donate` is omitted). |
+| **Same-event correlation** | Yes in Avro and on book updates via `(blockNumber, transactionIndex)` / `transactionHash` and `logIndex` (`BlockchainAttrs`); a `Swap`'s `TradeUpdate` carries no `BlockchainAttrs` and is paired positionally right before its `MultiLevelBookUpdate`. |
+| **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from PoolManager storage via `extsload` (auto-repairs on window-boundary mismatch); **backfillable** (~2 min for 6 h of MON/USDC) |
 | **Simulation & trading** | CLMM fill model (no order-queue model) · [UNIV4 Order Entry](../order-entry/univ4.md) |

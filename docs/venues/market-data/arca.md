@@ -7,6 +7,9 @@ US equities market data on NYSE Arca recorded via Databento under venue ID `ARCX
 | **Products & IDs** | US equities, namespaced by subscription: `ARCX.DBMBP10.SPY`, `ARCX.DBMBO.SPY` |
 | **Book** | 10-level images (`MBP-10`) or full L3 order-by-order (`MBO` + 1-minute snapshots); not depth-capped |
 | **Trades vs. book** | **No local trade cleaning** — the Engine does not apply trades to the book (`MBO` carries trades inline) |
+| **Per-event updates** | **Yes** for `MBO` (full L3 order-by-order on `ARCX.PILLAR`; `Fill` archived only); **No** for `MBP-10` (top 10 levels + trades only). |
+| **Same-event correlation** | In archive: **yes** for `MBO` (`flags` preserves `F_LAST`, plus `sourceSequence` and `tsEventNs`); **partial** for `MBP-10` (`flags` dropped; `sourceSequence` and `tsEventNs` archived). Downstream (`MarketDataUpdate`): **no** (`flags` and `sourceSequence` are not exposed; packets group by `tsRecvNs`). |
+| **Venue time ⇒ distinct event** | **Yes** on `tsEventNs` (single NYSE Arca Pillar matching engine; excludes `F_SNAPSHOT` seed records). |
 | **Clock** | Replay on `tsRecvNs` (**Databento's gateway clock**, not our host); `tsEventNs` preserved; `supports_venue_time`: **no** |
 | **Seeding & backfill** | `MBP-10` valid immediately; `MBO` seeds via `use_snapshot(true)` + 1-minute snapshots; **backfillable** via Databento historical API |
 | **Simulation & trading** | **Signals only** — no queue model or order-entry adapter (simulation refuses orders on `ARCX.*`) |

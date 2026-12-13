@@ -8,6 +8,9 @@ On-chain order-by-order perpetuals feed for Perpl on Monad mainnet (chain 143), 
 | **Chain & finality** | Monad mainnet (chain 143) · `default` records **finalized** blocks (~2 s lag); `proposed` publishes ~0.55 s sooner |
 | **Book** | Full **order-by-order** book with FIFO queue sequence; two streams (`order_events` + 1-minute `orderbook_snapshots`) plus `expired_orders.json` |
 | **Trades vs. book** | **Atomic** — each maker fill arrives as a combined `TradeOrderUpdate::Perpl` with its depth reduction |
+| **Per-event updates** | Yes for on-chain logs — each order/fill log archives 1:1 and book-moving logs emit normalized updates; order expiry emits no on-chain log and is synthesized as `OrderExpired` at `expiryBlock`. |
+| **Same-event correlation** | Yes — `(blockNumber, transactionIndex)` / `transactionHash` and `logIndex` group logs of one transaction in both Avro and normalized `BlockchainAttrs` (`OrderRequest` / `OrderBatchCompleted` also delimit batches in Avro). |
+| **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); UTC; `supports_venue_time`: **no** |
 | **Seeding & backfill** | Walks the contract's book by default (`PERPL_SEED_FROM_CHAIN`), falling back to snapshots; **backfillable** in parallel and repairable |
 | **Simulation & trading** | Order-by-order FIFO queue model · [Perpl Order Entry](../order-entry/perpl.md) |

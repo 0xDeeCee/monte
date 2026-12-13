@@ -8,6 +8,9 @@ On-chain order-by-order perpetuals feed for Aftermath Perpetuals on Sui mainnet,
 | **Chain & finality** | Sui mainnet · `default` records **finalized** checkpoints (~225 ms Mysticeti cadence) over gRPC v2; pre-checkpoint `executed` streaming (`AftermathExecutedFeed`) is **coming soon** |
 | **Book** | Full **order-by-order** book keyed by priority-encoded `u128` order IDs; three streams (`order_events`, 1-minute `orderbook_snapshots`, and `funding`); not depth-capped |
 | **Trades vs. book** | **Atomic** — each `FilledMakerOrders` entry arrives as a combined `TradeOrderUpdate::AftermathPerps` with its maker order's remaining size |
+| **Per-event updates** | Yes — each `PostedOrder`, `CanceledOrder`, and `FilledMakerOrders` entry becomes an archived row and normalized update (expired orders emit no log until touched by a match, where they appear as a zero-size removal). |
+| **Same-event correlation** | Yes — `(checkpoint, transactionIndex)` / `transactionDigest` group one transaction and `(checkpoint, eventIndex)` groups all maker fills of one taker match (`eventSubIndex` / `fill_index` orders fills), preserved in both Avro and normalized `BlockchainAttrs`. |
+| **Venue time ⇒ distinct event** | Yes on archived checkpoint `timestampNs` (different checkpoint timestamps ⇒ different checkpoints and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on checkpoint millisecond time (`timestampNs`); UTC; `supports_venue_time`: **no** |
 | **Seeding & backfill** | Walks the on-chain B+ tree over Sui GraphQL by default (`AFPERPS_SEED_FROM_CHAIN=true`), falling back to archived snapshots; **backfillable** via `START_CHECKPOINT` / `END_CHECKPOINT` |
 | **Simulation & trading** | Order-by-order queue model · [Aftermath Perps Order Entry](../order-entry/aftermath-perps.md) |
