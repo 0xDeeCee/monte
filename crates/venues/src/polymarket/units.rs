@@ -141,7 +141,7 @@ pub fn quantize_limit_order(
     if (scaled_price_f - scaled_price as f64).abs() > 1e-6
         || scaled_price == 0
         || scaled_price >= price_scale
-        || scaled_price % rounding.tick_step != 0
+        || !scaled_price.is_multiple_of(rounding.tick_step)
     {
         return Err(RejectReason::InvalidPrice(format!(
             "price {price} is not aligned to tick_size {}",

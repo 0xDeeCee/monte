@@ -566,7 +566,8 @@ impl PolymarketOrderTracker {
                 }
                 Vec::new()
             }
-            "CANCELED" | "CANCELLED" | "UNMATCHED" | _ => {
+            // CANCELED / CANCELLED / UNMATCHED and any other terminal status
+            _ => {
                 // If REST shows matched shares not yet reflected in our fills, leave
                 // the order open so the recovery settle loop keeps polling trades.
                 if let Some(matched) = record
