@@ -1,6 +1,7 @@
 use crate::background_avro_writer::BackgroundAvroWriter;
 use crate::config_refresh::{recv_refresh, spawn_config_watcher};
 use crate::level_events::{ArchivedTradeSide, Level, LevelChange, LevelPayload, TradeExtra};
+use crate::lighter_merger::LighterBookMerger;
 use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
@@ -54,6 +55,7 @@ pub async fn run_from_env() -> Result<()> {
 
 struct App {
     ws_url: String,
+    ws_auth_token: Option<String>,
     run_seconds: Option<Duration>,
     schema: &'static Schema,
     markets_by_index: HashMap<i64, MarketRuntime>,
@@ -99,6 +101,7 @@ impl App {
                         )?,
                         last_nonce: None,
                         consecutive_gaps: 0,
+                        book_merger: LighterBookMerger::new(),
                     },
                 ))
             })
@@ -108,6 +111,7 @@ impl App {
         }
         Ok(Self {
             ws_url: config.ws_url,
+            ws_auth_token: config.ws_auth_token,
             run_seconds: config.run_seconds,
             schema,
             markets_by_index,
@@ -131,6 +135,19 @@ impl App {
             .await
             .with_context(|| format!("failed to connect {}", self.ws_url))?;
 
+        if let Some(auth_token) = &self.ws_auth_token {
+            ws.send(Message::Text(
+                json!({
+                    "type": "auth",
+                    "auth": auth_token,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .context("failed to send Lighter websocket auth")?;
+        }
+
         for market_index in self.markets_by_index.keys() {
             ws.send(Message::Text(
                 json!({
@@ -142,6 +159,16 @@ impl App {
             ))
             .await
             .with_context(|| format!("failed to subscribe Lighter order_book/{market_index}"))?;
+            ws.send(Message::Text(
+                json!({
+                    "type": "subscribe",
+                    "channel": format!("ticker/{market_index}"),
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .with_context(|| format!("failed to subscribe Lighter ticker/{market_index}"))?;
             ws.send(Message::Text(
                 json!({
                     "type": "subscribe",
@@ -292,6 +319,16 @@ impl App {
         ws.send(Message::Text(
             json!({
                 "type": "subscribe",
+                "channel": format!("ticker/{market_index}"),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .with_context(|| format!("failed to subscribe Lighter ticker/{market_index}"))?;
+        ws.send(Message::Text(
+            json!({
+                "type": "subscribe",
                 "channel": format!("trade/{market_index}"),
             })
             .to_string()
@@ -327,6 +364,7 @@ impl App {
                 )?,
                 last_nonce: None,
                 consecutive_gaps: 0,
+                book_merger: LighterBookMerger::new(),
             },
         );
         Ok(())
@@ -359,12 +397,34 @@ impl App {
     }
 
     fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
-        // Route on the channel and type read without building the message, then
-        // decode the message straight from its text.
+        // Fast path: Lighter mainnet frames lead with `{"channel":"<kind>:<idx>",...}`.
+        // Routing by prefix avoids scanning the entire JSON payload twice; frames
+        // with whitespace, reordered keys, or control frames (e.g. `unsubscribed/`,
+        // `connected`, `authenticated`) fall through to the general `WsRoute` path.
+        if let Some(rest) = text.strip_prefix(r#"{"channel":""#) {
+            if rest.starts_with("order_book:") {
+                if let Ok(message) = serde_json::from_str::<WsOrderBookMessage<'_>>(text) {
+                    return self.apply_order_book(message, received_timestamp_ns);
+                }
+            } else if rest.starts_with("ticker:") {
+                if let Ok(message) = serde_json::from_str::<WsTickerMessage<'_>>(text) {
+                    return self.apply_ticker(message, received_timestamp_ns);
+                }
+            } else if rest.starts_with("trade:")
+                && let Ok(message) = serde_json::from_str::<WsTradeMessage<'_>>(text)
+                && message.error.is_none_or(|raw| raw.get() == "null")
+                && message.message_type.as_deref() != Some("error")
+            {
+                return self.apply_trades(message, received_timestamp_ns);
+            }
+        }
         let route: WsRoute =
             serde_json::from_str(text).with_context(|| format!("bad Lighter message {text}"))?;
         let message_type = route.message_type.and_then(raw_str);
         let message_type = message_type.as_deref();
+        if route.error.is_some_and(|raw| raw.get() != "null") || message_type == Some("error") {
+            bail!("Lighter websocket error: {text}");
+        }
         if message_type.is_some_and(|kind| kind.starts_with("unsubscribed/")) {
             return Ok(());
         }
@@ -373,20 +433,34 @@ impl App {
         };
         if channel.starts_with("order_book:") {
             if is_order_book_snapshot(message_type) || message_type == Some("update/order_book") {
-                self.handle_order_book(text, received_timestamp_ns)
+                let message: WsOrderBookMessage<'_> = serde_json::from_str(text)
+                    .context("failed to decode Lighter order_book message")?;
+                self.apply_order_book(message, received_timestamp_ns)
+            } else {
+                Ok(())
+            }
+        } else if channel.starts_with("ticker:") {
+            if is_ticker_message(message_type) {
+                let message: WsTickerMessage<'_> = serde_json::from_str(text)
+                    .context("failed to decode Lighter ticker message")?;
+                self.apply_ticker(message, received_timestamp_ns)
             } else {
                 Ok(())
             }
         } else if channel.starts_with("trade:") {
-            self.handle_trades(text, received_timestamp_ns)
+            let message: WsTradeMessage =
+                serde_json::from_str(text).context("failed to decode Lighter trade message")?;
+            self.apply_trades(message, received_timestamp_ns)
         } else {
             Ok(())
         }
     }
 
-    fn handle_order_book(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
-        let message: WsOrderBookMessage =
-            serde_json::from_str(text).context("failed to decode Lighter order_book message")?;
+    fn apply_order_book(
+        &mut self,
+        message: WsOrderBookMessage<'_>,
+        received_timestamp_ns: i64,
+    ) -> Result<()> {
         let market_index = parse_channel_market_index(&message.channel, "order_book")?;
         let Some(market) = self.markets_by_index.get_mut(&market_index) else {
             return Ok(());
@@ -420,10 +494,10 @@ impl App {
             };
             market.last_nonce = Some(nonce);
             self.resubscribe.retain(|&idx| idx != market_index);
-            LighterPayload::Snapshot {
-                bids: levels_from_ws(message.order_book.bids, "order_book bid")?,
-                asks: levels_from_ws(message.order_book.asks, "order_book ask")?,
-            }
+            let bids = levels_from_ws(message.order_book.bids, "order_book bid")?;
+            let asks = levels_from_ws(message.order_book.asks, "order_book ask")?;
+            market.book_merger.apply_snapshot(nonce, &bids, &asks);
+            LighterPayload::Snapshot { bids, asks }
         } else if message_type == Some("update/order_book") {
             match check_order_book_nonce(market.last_nonce, begin_nonce, source_sequence) {
                 None | Some(NonceCheck::Stale) => return Ok(()),
@@ -448,6 +522,7 @@ impl App {
                         MAX_CONSECUTIVE_GAPS,
                     );
                     market.last_nonce = None;
+                    market.book_merger.reset();
                     // Emit an empty snapshot marker so live and replay consumers
                     // unseed the book until the resubscribe snapshot arrives.
                     market.append_event(LighterEvent {
@@ -472,12 +547,14 @@ impl App {
                 Some(NonceCheck::Apply) => {
                     market.consecutive_gaps = 0;
                     market.last_nonce = source_sequence;
-                    LighterPayload::L2Update {
-                        changes: level_changes_from_ws(
-                            message.order_book.bids,
-                            message.order_book.asks,
-                        )?,
+                    let raw_changes =
+                        level_changes_from_ws(message.order_book.bids, message.order_book.asks)?;
+                    let nonce = source_sequence.expect("NonceCheck::Apply requires nonce");
+                    let changes = market.book_merger.apply_book_delta(nonce, &raw_changes);
+                    if changes.is_empty() {
+                        return Ok(());
                     }
+                    LighterPayload::L2Update { changes }
                 }
             }
         } else {
@@ -497,9 +574,74 @@ impl App {
         })
     }
 
-    fn handle_trades(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
-        let message: WsTradeMessage =
-            serde_json::from_str(text).context("failed to decode Lighter trade message")?;
+    fn apply_ticker(
+        &mut self,
+        message: WsTickerMessage<'_>,
+        received_timestamp_ns: i64,
+    ) -> Result<()> {
+        if !is_ticker_message(message.message_type.as_deref()) {
+            return Ok(());
+        }
+        let market_index = parse_channel_market_index(&message.channel, "ticker")?;
+        let Some(market) = self.markets_by_index.get_mut(&market_index) else {
+            return Ok(());
+        };
+        let Some(nonce) = message.nonce else {
+            return Ok(());
+        };
+        let timestamp_ns = message
+            .ticker
+            .last_updated_at
+            .or(message.last_updated_at)
+            .map(|value| timestamp_us_to_ns(VENUE, value))
+            .transpose()?
+            .or(message
+                .timestamp
+                .map(|value| timestamp_ms_to_ns(VENUE, value))
+                .transpose()?)
+            .unwrap_or(received_timestamp_ns);
+        let best_bid = message
+            .ticker
+            .b
+            .map(|level| {
+                Ok::<_, anyhow::Error>(Level {
+                    price: parse_decimal_f64(VENUE, &level.price, "ticker bid price")?,
+                    size: parse_decimal_f64(VENUE, &level.size, "ticker bid size")?,
+                })
+            })
+            .transpose()?;
+        let best_ask = message
+            .ticker
+            .a
+            .map(|level| {
+                Ok::<_, anyhow::Error>(Level {
+                    price: parse_decimal_f64(VENUE, &level.price, "ticker ask price")?,
+                    size: parse_decimal_f64(VENUE, &level.size, "ticker ask size")?,
+                })
+            })
+            .transpose()?;
+        let changes = market.book_merger.apply_bbo(nonce, best_bid, best_ask);
+        if changes.is_empty() {
+            return Ok(());
+        }
+        market.append_event(LighterEvent {
+            timestamp_ns,
+            received_timestamp_ns,
+            market_type: market.config.market_type,
+            symbol: market.config.symbol.clone(),
+            market_index,
+            source_sequence: Some(nonce),
+            offset: None,
+            begin_nonce: None,
+            payload: LighterPayload::L2Update { changes },
+        })
+    }
+
+    fn apply_trades(
+        &mut self,
+        message: WsTradeMessage<'_>,
+        received_timestamp_ns: i64,
+    ) -> Result<()> {
         let market_index = parse_channel_market_index(&message.channel, "trade")?;
         let Some(market) = self.markets_by_index.get_mut(&market_index) else {
             return Ok(());
@@ -533,6 +675,10 @@ impl App {
                         trade_type: trade.trade_type,
                         tx_hash: trade.tx_hash,
                         is_maker_ask: trade.is_maker_ask,
+                        ask_account_id: trade.ask_account_id,
+                        bid_account_id: trade.bid_account_id,
+                        ask_order_id: trade.ask_id,
+                        bid_order_id: trade.bid_id,
                     },
                 },
             })?;
@@ -549,6 +695,8 @@ struct MarketRuntime {
     /// Last applied order-book `nonce`, or `None` while waiting for a snapshot.
     last_nonce: Option<i64>,
     consecutive_gaps: u32,
+    /// Merges per-nonce `ticker` BBO updates with 50 ms batched `order_book` deltas.
+    book_merger: LighterBookMerger,
 }
 
 impl MarketRuntime {
@@ -582,6 +730,7 @@ impl MarketRuntime {
 #[derive(Clone)]
 struct Config {
     ws_url: String,
+    ws_auth_token: Option<String>,
     data_dir: PathBuf,
     run_seconds: Option<Duration>,
     segment_duration: Option<Duration>,
@@ -599,6 +748,9 @@ impl Config {
         let market_indexes = recorded_market_indexes()?;
         let ws_url = env_var_any(&["LIGHTER_WS_URL", "WS_URL"])
             .unwrap_or_else(|| DEFAULT_WS_URL.to_string());
+        let ws_auth_token = env_var_any(&["LIGHTER_WS_AUTH_TOKEN"])
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty());
         let rest_url = env_var_any(&["LIGHTER_REST_URL"])
             .unwrap_or_else(|| lighter::DEFAULT_REST_URL.to_string());
         let market_data_root = market_data_root_env();
@@ -617,6 +769,7 @@ impl Config {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             ws_url,
+            ws_auth_token,
             data_dir,
             run_seconds,
             segment_duration,
@@ -760,6 +913,10 @@ struct LighterTradeExtra {
     trade_type: String,
     tx_hash: String,
     is_maker_ask: bool,
+    ask_account_id: Option<i64>,
+    bid_account_id: Option<i64>,
+    ask_order_id: Option<i64>,
+    bid_order_id: Option<i64>,
 }
 
 impl TradeExtra for LighterTradeExtra {
@@ -768,6 +925,22 @@ impl TradeExtra for LighterTradeExtra {
             ("tradeType".to_string(), Value::String(self.trade_type)),
             ("txHash".to_string(), Value::String(self.tx_hash)),
             ("isMakerAsk".to_string(), Value::Boolean(self.is_maker_ask)),
+            (
+                "askAccountId".to_string(),
+                optional_long_value(self.ask_account_id),
+            ),
+            (
+                "bidAccountId".to_string(),
+                optional_long_value(self.bid_account_id),
+            ),
+            (
+                "askOrderId".to_string(),
+                optional_long_value(self.ask_order_id),
+            ),
+            (
+                "bidOrderId".to_string(),
+                optional_long_value(self.bid_order_id),
+            ),
         ]
     }
 }
@@ -779,11 +952,14 @@ struct WsRoute<'a> {
     channel: Option<&'a RawValue>,
     #[serde(rename = "type", default, borrow, deserialize_with = "raw_field")]
     message_type: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw_field")]
+    error: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
 struct WsOrderBookMessage<'a> {
-    channel: String,
+    #[serde(borrow)]
+    channel: WsStr<'a>,
     #[serde(default)]
     last_updated_at: Option<i64>,
     #[serde(default)]
@@ -792,8 +968,8 @@ struct WsOrderBookMessage<'a> {
     order_book: WsOrderBook<'a>,
     #[serde(default)]
     timestamp: Option<i64>,
-    #[serde(rename = "type", default)]
-    message_type: Option<String>,
+    #[serde(rename = "type", default, borrow)]
+    message_type: Option<WsStr<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -821,8 +997,39 @@ struct WsLevel<'a> {
 }
 
 #[derive(Deserialize)]
-struct WsTradeMessage {
-    channel: String,
+struct WsTickerMessage<'a> {
+    #[serde(borrow)]
+    channel: WsStr<'a>,
+    #[serde(default)]
+    last_updated_at: Option<i64>,
+    #[serde(default)]
+    nonce: Option<i64>,
+    #[serde(borrow)]
+    ticker: WsTicker<'a>,
+    #[serde(default)]
+    timestamp: Option<i64>,
+    #[serde(rename = "type", default, borrow)]
+    message_type: Option<WsStr<'a>>,
+}
+
+#[derive(Deserialize)]
+struct WsTicker<'a> {
+    #[serde(default, borrow)]
+    a: Option<WsLevel<'a>>,
+    #[serde(default, borrow)]
+    b: Option<WsLevel<'a>>,
+    #[serde(default)]
+    last_updated_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct WsTradeMessage<'a> {
+    #[serde(borrow)]
+    channel: WsStr<'a>,
+    #[serde(rename = "type", default, borrow)]
+    message_type: Option<WsStr<'a>>,
+    #[serde(default, borrow, deserialize_with = "raw_field")]
+    error: Option<&'a RawValue>,
     #[serde(default)]
     trades: Vec<WsTrade>,
     #[serde(default)]
@@ -843,6 +1050,14 @@ struct WsTrade {
     timestamp: i64,
     #[serde(default)]
     transaction_time: Option<i64>,
+    #[serde(default)]
+    ask_account_id: Option<i64>,
+    #[serde(default)]
+    bid_account_id: Option<i64>,
+    #[serde(default)]
+    ask_id: Option<i64>,
+    #[serde(default)]
+    bid_id: Option<i64>,
 }
 
 /// One background rotating writer for a Lighter market.
@@ -930,6 +1145,13 @@ fn side_from_maker_ask(is_maker_ask: bool) -> Side {
 
 fn is_order_book_snapshot(message_type: Option<&str>) -> bool {
     matches!(message_type, Some("subscribed/order_book") | None)
+}
+
+fn is_ticker_message(message_type: Option<&str>) -> bool {
+    matches!(
+        message_type,
+        Some("subscribed/ticker") | Some("update/ticker") | None
+    )
 }
 
 /// Outcome of checking a Lighter `update/order_book` message's `(begin_nonce, nonce)`

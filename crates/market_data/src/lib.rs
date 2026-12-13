@@ -39,6 +39,7 @@ pub mod kuru2;
 mod latency_bench;
 mod level_events;
 pub mod lighter;
+mod lighter_merger;
 pub mod live_consume;
 pub mod live_publish;
 mod local_book;

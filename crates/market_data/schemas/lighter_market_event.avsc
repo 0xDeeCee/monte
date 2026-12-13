@@ -152,6 +152,30 @@
               "name": "isMakerAsk",
               "type": "boolean",
               "doc": "Lighter trade is_maker_ask field."
+            },
+            {
+              "name": "askAccountId",
+              "type": ["null", "long"],
+              "default": null,
+              "doc": "Lighter trade ask_account_id when present."
+            },
+            {
+              "name": "bidAccountId",
+              "type": ["null", "long"],
+              "default": null,
+              "doc": "Lighter trade bid_account_id when present."
+            },
+            {
+              "name": "askOrderId",
+              "type": ["null", "long"],
+              "default": null,
+              "doc": "Lighter trade ask_id (exchange order index) when present."
+            },
+            {
+              "name": "bidOrderId",
+              "type": ["null", "long"],
+              "default": null,
+              "doc": "Lighter trade bid_id (exchange order index) when present."
             }
           ]
         }

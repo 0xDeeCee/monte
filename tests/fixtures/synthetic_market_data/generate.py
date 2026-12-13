@@ -373,6 +373,10 @@ class Run:
         trade_id = out.get("tradeId")
         if isinstance(trade_id, str) and not trade_id.isdigit():
             out["tradeId"] = str(uuid.UUID(int=self.rng.getrandbits(128), version=4))
+        for key in ("askAccountId", "bidAccountId", "askOrderId", "bidOrderId"):
+            value = out.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                out[key] = self.rng.randrange(1, 1 << 53)
         return out
 
     # The run.
