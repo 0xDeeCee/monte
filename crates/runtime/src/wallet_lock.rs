@@ -105,6 +105,28 @@ pub fn claim_atlas_account_market(account: &str, market_id: u64) -> Result<(), R
     })
 }
 
+/// Claim QFEX API key fingerprint `key_fp` for this process until it exits.
+pub fn claim_qfex_key(key_fp: &str) -> Result<(), RuntimeBuildError> {
+    let key_fp = key_fp.to_ascii_lowercase();
+    claim_named(&format!("qfex-key-{key_fp}"), |holder| {
+        format!(
+            "QFEX API key {key_fp} is already trading under {holder}. Each strategy \
+             needs its own API key; give this one a separate key or stop the other first."
+        )
+    })
+}
+
+/// Claim QFEX subaccount `account_id` for this process until it exits.
+pub fn claim_qfex_account(account_id: &str) -> Result<(), RuntimeBuildError> {
+    let account_id = account_id.to_ascii_lowercase();
+    claim_named(&format!("qfex-account-{account_id}"), |holder| {
+        format!(
+            "QFEX subaccount {account_id} is already trading under {holder}. Each strategy \
+             needs its own subaccount; give this one a separate subaccount or stop the other first."
+        )
+    })
+}
+
 /// Claim Lighter API key `api_key_index` of account `account_index` for this
 /// process until it exits: its transaction nonces are one sender's.
 pub fn claim_lighter_api_key(

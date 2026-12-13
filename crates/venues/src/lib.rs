@@ -25,6 +25,7 @@ pub mod okx;
 pub mod perpl;
 pub mod polymarket;
 pub mod pyth;
+pub mod qfex;
 pub mod resting_at_startup;
 pub mod signing;
 pub mod strategy_key;

@@ -195,6 +195,18 @@ Each venue's book messages and book lead are set in
 - **Depth.** Uncapped full book (`price_change` deltas + post-match `book` snapshots).
 - **Book lead:** 50 ms.
 
+### QFEX
+
+Measured 2026-12-12 on live `wss://mds.qfex.com` across `US100-USD`, `US500-USD`,
+`CL-USD`, `GOLD-USD`, `SILVER-USD`, `NVDA-USD`, `TSLA-USD`, and `AAPL-USD`:
+
+- **Trades first.** `level2` pulses a full 20-level snapshot every 500 ms
+  (median `recv - venue` 119 ms), while `trade` prints in real time (median
+  `recv - venue` 74 ms). All 11 observed trades arrived 167–497 ms before the
+  next 500 ms `level2` image that reflected them.
+- **Depth.** 20 levels a side (`images = true`).
+- **Book lead:** 0 ms.
+
 ## Enabling another venue
 
 - **Check how its trades are ordered against its book messages** first, as

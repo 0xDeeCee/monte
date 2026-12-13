@@ -51,6 +51,7 @@ NATIVE_ID_RECORDERS: dict[str, dict[str, type]] = {
     "extended_recorder": {"market": str},
     "lighter_recorder": {"market_index": int},
     "atlas_recorder": {"market_id": int},
+    "qfex_recorder": {"symbol": str},
     "travix_recorder": {"symbol": str},
     "databento_recorder": {"raw_symbol": str},
     "pyth_recorder": {"pyth_lazer_id": int},

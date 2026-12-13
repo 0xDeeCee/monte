@@ -471,6 +471,7 @@ Defined by `NATIVE_ID_RECORDERS` in
 | Upbit | `upbit_recorder` | `{"market": "KRW-BTC"}` | Hot-reloads |
 | Lighter | `lighter_recorder` | `{"market_index": 91}` | Hot-reloads |
 | Extended | `extended_recorder` | `{"market": "BTC-USD"}` or `{"market": "BTCSPOT-USD"}` | Read at startup; restart to add/remove markets |
+| QFEX | `qfex_recorder` | `{"symbol": "AAPL-USD"}` | Hot-reloads |
 | Travix | `travix_recorder` | `{"symbol": "BTC-USDC"}` | Hot-reloads |
 | Databento | `databento_recorder` | `{"raw_symbol": "SPY"}` | Within `DATABENTO_DATASET` |
 | Pyth Pro | `pyth_recorder` | `{"pyth_lazer_id": 346, "comment": "PYTH.METAL.XAUUSD"}` | Within `PYTH_PRO_CHANNEL`; `"comment"` is optional and ignored |

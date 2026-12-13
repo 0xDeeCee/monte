@@ -114,6 +114,8 @@ pub enum BalanceSource {
     },
     /// Polymarket CLOB account (authenticated via L2 HMAC-SHA256).
     Polymarket(crate::polymarket::PolymarketBalanceParams),
+    /// QFEX perpetual account (authenticated via HMAC-SHA256 headers).
+    Qfex(crate::qfex::QfexBalanceParams),
 }
 
 /// Reads use a separate client and a bounded timeout.
@@ -147,8 +149,9 @@ impl BalanceReader {
             BalanceSource::Binance { .. } | BalanceSource::Bybit { .. } => {}
             BalanceSource::Extended(_)
             | BalanceSource::Coinbase { .. }
-            | BalanceSource::Travix { .. }
-            | BalanceSource::Polymarket(_) => {
+            | BalanceSource::Polymarket(_)
+            | BalanceSource::Qfex(_)
+            | BalanceSource::Travix { .. } => {
                 if owner.trim().is_empty() {
                     return Err(EvmError::new("account identifier is empty"));
                 }
@@ -173,6 +176,9 @@ impl BalanceReader {
             }
             BalanceSource::Polymarket(params) => {
                 crate::polymarket::read_polymarket_wallet_balances(params).map_err(EvmError::new)
+            }
+            BalanceSource::Qfex(params) => {
+                crate::qfex::rest::read_wallet_balances_blocking(params)
             }
             BalanceSource::HelloTrade { api_url, native_id } => {
                 hellotrade::read_hellotrade_balances(api_url, &self.owner, native_id)

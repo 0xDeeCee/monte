@@ -50,6 +50,11 @@ impl QueueModel {
             // its diff-depth recordings send changes, and `apply_changes`
             // reads the feed as one once the first arrives.
             SourceExchange::HelloTrade | SourceExchange::Binance => levels(true, 0),
+            // Measured 2026-12-12 on live wss://mds.qfex.com: `level2` sends a
+            // 20-level full book image every 500 ms while `trade` prints in
+            // real time (167-497 ms before the next L2 image that reflects it),
+            // so `images: true` and `book_lead_ns: 0`.
+            SourceExchange::Qfex => levels(true, 0),
             SourceExchange::Hyperliquid => levels(true, HYPERLIQUID_BOOK_LEAD_NS),
             // Measured 2026-12-11 on live BTC-USD (7-min recording, 9 seeded trades):
             // 7/9 trades arrived 5.6-13.2 ms before the 10 ms BBO update, while 2/9

@@ -11,7 +11,7 @@
 
 use crate::{
     atlas, binance, bitget, bybit, cdc, coinbase, crystal, extended, gate, hellotrade, hyperliquid,
-    kraken, kucoin, kuru, kuru2, lighter, okx, perpl, polymarket, travix, univ3, univ4,
+    kraken, kucoin, kuru, kuru2, lighter, okx, perpl, polymarket, qfex, travix, univ3, univ4,
 };
 use monte_execution::FeeBps;
 
@@ -112,6 +112,11 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // maker rebates on fee-enabled markets, docs.polymarket.com, 2026-12),
         // so there is no single flat bps default.
         polymarket::VENUE => None,
+        // QFEX Tier 5 (< $2M 30-day effective volume; docs.qfex.com/qfex/fees,
+        // 2026-12): single stocks (the common case across ~340 listed symbols)
+        // pay 5.0 bps maker / 10.0 bps taker; commodities and equity indices
+        // pay 2.0 bps maker / 5.0 bps taker (specify in simulation spec).
+        qfex::VENUE => bps(5.0, 10.0),
         _ => None,
     }
 }
@@ -184,6 +189,7 @@ mod tests {
             ("AFPERPS.BTCUSDCP", (-0.5, 4.5)),
             ("PERPL.MONAUSDP", (0.45, 3.45)),
             ("HELLOTRADE.BTCUSDCP", (0.0, 2.0)),
+            ("QFEX.AAPLUSDP", (5.0, 10.0)),
             ("UNIV3.143.MONUSDC_3000", (-30.0, 30.0)),
             ("UNIV4.143.MONUSDC_500", (-5.0, 5.0)),
         ] {

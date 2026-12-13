@@ -34,6 +34,7 @@ pub mod order_rules;
 pub mod output_access;
 pub mod perpl;
 pub mod polymarket;
+pub mod qfex;
 pub mod secrets_env;
 pub mod strategy_simulation;
 pub mod travix;
@@ -424,6 +425,7 @@ fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
         VenueConfig::Binance(_) => SourceExchange::Binance,
         VenueConfig::Bybit(_) => SourceExchange::Bybit,
         VenueConfig::Coinbase(_) => SourceExchange::Coinbase,
+        VenueConfig::Qfex(_) => SourceExchange::Qfex,
         VenueConfig::Travix(_) => SourceExchange::Travix,
         VenueConfig::Polymarket(_) => SourceExchange::Polymarket,
         VenueConfig::Univ3(_) => SourceExchange::Univ3,

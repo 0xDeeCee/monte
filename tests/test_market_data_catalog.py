@@ -368,6 +368,7 @@ class MarketDataCatalogTests(unittest.TestCase):
             (("lighter", "spot", "events", "WEETHUSDC"), "LIGHTER.WEETHUSDC", "events"),
             (("extended", "perp", "events", "BTCUSDCP"), "EXTENDED.BTCUSDCP", "events"),
             (("extended", "spot", "events", "BTCUSDC"), "EXTENDED.BTCUSDC", "events"),
+            (("qfex", "events", "AAPLUSDP"), "QFEX.AAPLUSDP", "events"),
             (("db", "equsm", "events", "AAPL"), "DB.EQUSM.AAPL", "events"),
             (("xnas", "dbcmbp1", "events", "ANT"), "XNAS.DBCMBP1.ANT", "events"),
             (("xnas", "dbmbp10", "events", "SPY"), "XNAS.DBMBP10.SPY", "events"),

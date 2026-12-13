@@ -1148,9 +1148,10 @@ fn validate_separate_signing_keys(
         },
         errors,
     );
+    crate::venues::qfex::validate_qfex_multi_venue(venues, listed_venues, errors);
 }
 
-fn validate_distinct_api_key_envs<'a>(
+pub(crate) fn validate_distinct_api_key_envs<'a>(
     venues: &'a [VenueConfig],
     listed_venues: bool,
     field: &str,
@@ -1216,6 +1217,7 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
             crate::venues::binance::validate_binance_venue(config, errors)
         }
         VenueConfig::Bybit(config) => crate::venues::bybit::validate_bybit_venue(config, errors),
+        VenueConfig::Qfex(config) => crate::venues::qfex::validate_qfex_venue(config, errors),
         VenueConfig::Travix(config) => {
             crate::venues::travix::validate_travix_venue(config, errors)
         }

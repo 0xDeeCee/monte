@@ -123,6 +123,7 @@ Venues that resolve their own markets, and the entry each lists:
 | Upbit | `{"market": "KRW-BTC"}` |
 | Lighter | `{"market_index": 91}` |
 | Extended | `{"market": "BTC-USD"}` (perp) or `{"market": "BTCSPOT-USD"}` (spot) |
+| QFEX | `{"symbol": "AAPL-USD"}` |
 | Travix | `{"symbol": "BTC-USDC"}` |
 | Databento | `{"raw_symbol": "SPY"}`, within `DATABENTO_DATASET` / `DATABENTO_SCHEMA`; named `DB.EQUSM.<symbol>` for `EQUS.MINI` and `<MIC>.<schema namespace>.<symbol>` (e.g. `XNAS.DBCMBP1.<symbol>`, `XNAS.DBMBP10.<symbol>`, `XNAS.DBMBO.<symbol>`) for single-exchange feeds |
 | HelloTrade | `{"native_id": "BTC"}` |

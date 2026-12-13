@@ -638,6 +638,7 @@ class DeploymentServicesTests(unittest.TestCase):
             ("polymarket_recorder", {"token_id": "6356300951"}, {"token_id": ""}),
             ("upbit_recorder", {"market": "KRW-BTC"}, {"market": ""}),
             ("extended_recorder", {"market": "BTC-USD"}, {"market": ""}),
+            ("qfex_recorder", {"symbol": "AAPL-USD"}, {"symbol": ""}),
             ("lighter_recorder", {"market_index": 91}, {"market_index": "91"}),
             ("databento_recorder", {"raw_symbol": "SPY"}, {"symbol": "SPY"}),
             ("hellotrade_recorder", {"native_id": "BTC"}, {"native_id": "BTC "}),

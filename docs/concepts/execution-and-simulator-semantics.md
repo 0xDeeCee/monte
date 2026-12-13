@@ -238,6 +238,9 @@ The other venues are refused:
   decides its order, and HelloTrade's replay does not read its venue time.
 - **Extended:** deferred until multi-hour live recordings characterize clock
   stability across its 100 ms full-book, 10 ms BBO, and public-trades streams.
+- **QFEX:** deferred because `level2` snapshots carry ~45 ms higher publish
+  delay than real-time `trade` prints, so venue-time ordering can invert
+  trade-vs-book arrival without further clock characterization.
 - **Travix:** `v1_orderbook` frames carry no venue timestamp, and Travix has no
   simulator queue model until live book-vs-trade ordering is measured.
 - **Polymarket:** book updates (`price_change` and post-trade `book`) lead

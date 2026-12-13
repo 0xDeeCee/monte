@@ -2497,6 +2497,48 @@ class StrategySimulationTests(unittest.TestCase):
                     f"Polymarket simulation fixture mismatch in {name}",
                 )
 
+    def test_qfex_aaplusdp_simulation_matches_fixtures(self) -> None:
+        """QFEX.AAPLUSDP, a level venue sending full 20-level snapshots every
+        500 ms with real-time trades leading the book. A post-only modify
+        Quoter over 59 s of 2026-12-12 live data exercises submits and native
+        modifies against recorded size rules and level-image queue dynamics.
+        """
+        fixture = self.FIXTURES / "simulations" / "qfex_aaplusdp_2026-12-12"
+        spec = json.loads((fixture / "simulation.json").read_text(encoding="utf-8"))
+        with TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "strategy.json").write_text(
+                (fixture / "strategy.json").read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            spec["market_data_root"] = str(self.FIXTURES / "market_data")
+            spec["output"] = {
+                "actions_csv": str(tmp / "actions.csv"),
+                "responses_csv": str(tmp / "responses.csv"),
+                "fills_csv": str(tmp / "fills.csv"),
+                "states_csv": str(tmp / "states.csv"),
+            }
+            spec_path = tmp / "simulation.json"
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            result = run_strategy_simulation_binary(spec_path, self.REPO_ROOT)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            summary = json.loads(result.stdout)
+            stats = summary["instr_stats"]["QFEX.AAPLUSDP"]
+            self.assertEqual(stats["num_fills"], 3)
+            self.assertAlmostEqual(stats["pass_volume"], 0.3)
+            self.assertEqual(stats["aggr_volume"], 0.0)
+            self.assertEqual(stats["num_submit_attempts"], 8)
+            self.assertEqual(stats["num_submit_rejects"], 2)
+            self.assertEqual(stats["num_submit_successes"], 6)
+            self.assertEqual(stats["num_cancel_attempts"], 1)
+            self.assertEqual(stats["num_cancel_successes"], 1)
+            for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):
+                self.assertEqual(
+                    (tmp / name).read_text(encoding="utf-8"),
+                    (fixture / name).read_text(encoding="utf-8"),
+                    f"QFEX simulation fixture mismatch in {name}",
+                )
+
     def test_lighter_account_type_standard_applies_zero_fees_and_cancel_speed_bump(self) -> None:
         fixture = self.FIXTURES / "simulations" / "lighter_btcusdcp_2026-10-26_023020_023120"
         spec = json.loads((fixture / "simulation.json").read_text(encoding="utf-8"))

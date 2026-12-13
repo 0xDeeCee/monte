@@ -28,6 +28,7 @@ CASES = [
     ('lighter/perp/events/MON', 'LIGHTER.MONUSDCP'),
     ('extended/perp/events/BTCUSDCP', 'EXTENDED.BTCUSDCP'),
     ('extended/spot/events/BTCUSDC', 'EXTENDED.BTCUSDC'),
+    ('qfex/events/AAPLUSDP', 'QFEX.AAPLUSDP'),
     ('binance/usdm/events/MONUSDT', 'BINANCE.MONUSDTP'),
     ('bybit/spot/events/MONUSDT', 'BYBIT.MONUSDT'),
 ]

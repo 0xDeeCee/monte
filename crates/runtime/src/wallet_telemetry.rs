@@ -111,6 +111,7 @@ impl WalletMonitor {
             VenueConfig::Binance(v) => v.instrument.clone(),
             VenueConfig::Bybit(v) => v.instrument.clone(),
             VenueConfig::Coinbase(v) => v.instrument.clone(),
+            VenueConfig::Qfex(v) => v.instrument.clone(),
             VenueConfig::Travix(v) => v.instrument.clone(),
             VenueConfig::Polymarket(v) => v.instrument.clone(),
             VenueConfig::Univ3(v) => v.instrument.clone(),
@@ -404,6 +405,28 @@ pub(crate) fn balance_reader(
                 signer,
             }
         }
+        VenueConfig::Qfex(v) => {
+            let rest_url = crate::qfex::qfex_endpoints(v).rest_url;
+            let venue_symbol = v
+                .symbol
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or("Missing QFEX symbol")?;
+            let instrument = v
+                .instrument
+                .as_ref()
+                .map(|instrument| instrument.to_string())
+                .ok_or("Missing QFEX instrument")?;
+            let credentials = crate::qfex::qfex_credentials(v)?;
+            BalanceSource::Qfex(monte_venues::qfex::QfexBalanceParams {
+                rest_url,
+                venue_symbol,
+                instrument,
+                credentials,
+            })
+        }
         VenueConfig::Travix(v) => {
             let rest_url = crate::travix::travix_endpoints(v).rest_url;
             let pair_name = v
@@ -472,6 +495,7 @@ pub(crate) fn balance_reader(
             | BalanceSource::Binance { .. }
             | BalanceSource::Bybit { .. }
             | BalanceSource::Coinbase { .. }
+            | BalanceSource::Qfex(_)
             | BalanceSource::Travix { .. }
             | BalanceSource::Polymarket(_)
     ) {

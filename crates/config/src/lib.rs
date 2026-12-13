@@ -222,6 +222,7 @@ pub enum VenueConfig {
     Perpl(PerplVenueConfig),
     Binance(BinanceVenueConfig),
     Bybit(BybitVenueConfig),
+    Qfex(QfexVenueConfig),
     Travix(TravixVenueConfig),
     Polymarket(PolymarketVenueConfig),
     Univ3(Univ3VenueConfig),
@@ -260,6 +261,7 @@ impl<'de> Deserialize<'de> for VenueConfig {
             "Perpl" => serde_json::from_value(body).map(Self::Perpl),
             "Binance" => serde_json::from_value(body).map(Self::Binance),
             "Bybit" => serde_json::from_value(body).map(Self::Bybit),
+            "Qfex" => serde_json::from_value(body).map(Self::Qfex),
             "Travix" => serde_json::from_value(body).map(Self::Travix),
             "Polymarket" => serde_json::from_value(body).map(Self::Polymarket),
             "Univ3" => serde_json::from_value(body).map(Self::Univ3),
@@ -324,6 +326,7 @@ impl VenueConfig {
             Self::Perpl(_) => "Perpl",
             Self::Binance(_) => "Binance",
             Self::Bybit(_) => "Bybit",
+            Self::Qfex(_) => "Qfex",
             Self::Travix(_) => "Travix",
             Self::Polymarket(_) => "Polymarket",
             Self::Univ3(_) => "Univ3",
@@ -347,6 +350,7 @@ impl VenueConfig {
             Self::Perpl(config) => config.instrument.as_ref(),
             Self::Binance(config) => config.instrument.as_ref(),
             Self::Bybit(config) => config.instrument.as_ref(),
+            Self::Qfex(config) => config.instrument.as_ref(),
             Self::Travix(config) => config.instrument.as_ref(),
             Self::Polymarket(config) => config.instrument.as_ref(),
             Self::Univ3(config) => config.instrument.as_ref(),
@@ -379,6 +383,7 @@ impl VenueConfig {
             | Self::Hyperliquid(_)
             | Self::Lighter(_)
             | Self::Perpl(_)
+            | Self::Qfex(_)
             | Self::Travix(_) => None,
         }
     }
@@ -393,11 +398,13 @@ impl VenueConfig {
     }
 
     /// Whether the venue signs with `private_key_env` (`STRATEGY_PRIVATE_KEY`):
-    /// a Perpl venue whose orders are forwarded, or an OKX, Binance, or Bybit
-    /// venue (which sign with API keys and secrets), holds none.
+    /// a Perpl venue whose orders are forwarded, or an OKX, Binance, Bybit, or
+    /// QFEX venue (which sign with API keys and secrets), holds none.
     pub fn signs_with_key(&self) -> bool {
-        !matches!(self, Self::Okx(_) | Self::Binance(_) | Self::Bybit(_))
-            && !matches!(self, Self::Perpl(config) if config.forwarded())
+        !matches!(
+            self,
+            Self::Okx(_) | Self::Binance(_) | Self::Bybit(_) | Self::Qfex(_)
+        ) && !matches!(self, Self::Perpl(config) if config.forwarded())
     }
 
     /// How the venue uses its signing key; see [`KeyUse`].
@@ -421,8 +428,9 @@ impl VenueConfig {
             | Self::Binance(_)
             | Self::Bybit(_)
             | Self::Coinbase(_)
-            | Self::Travix(_)
-            | Self::Polymarket(_) => KeyUse::Unshared,
+            | Self::Polymarket(_)
+            | Self::Qfex(_)
+            | Self::Travix(_) => KeyUse::Unshared,
         }
     }
 
@@ -438,7 +446,7 @@ impl VenueConfig {
             Self::Hyperliquid(config) => config.private_key_env.as_deref(),
             Self::Kraken(config) => config.private_key_env.as_deref(),
             Self::Lighter(config) => config.private_key_env.as_deref(),
-            Self::Okx(_) | Self::Binance(_) | Self::Bybit(_) => None,
+            Self::Okx(_) | Self::Binance(_) | Self::Bybit(_) | Self::Qfex(_) => None,
             Self::Coinbase(config) => config.private_key_env.as_deref(),
             Self::Perpl(config) => config.private_key_env.as_deref(),
             Self::Travix(config) => config.private_key_env.as_deref(),
@@ -464,6 +472,7 @@ impl VenueConfig {
             Self::Perpl(config) => config.tick_size,
             Self::Binance(config) => config.tick_size,
             Self::Bybit(config) => config.tick_size,
+            Self::Qfex(config) => config.tick_size,
             Self::Travix(config) => config.tick_size,
             Self::Polymarket(config) => config.tick_size,
             Self::Univ3(config) => config.tick_size,
@@ -565,6 +574,13 @@ impl VenueConfig {
     pub fn as_bybit(&self) -> Option<&BybitVenueConfig> {
         match self {
             Self::Bybit(config) => Some(config),
+            _ => None,
+        }
+    }
+
+    pub fn as_qfex(&self) -> Option<&QfexVenueConfig> {
+        match self {
+            Self::Qfex(config) => Some(config),
             _ => None,
         }
     }

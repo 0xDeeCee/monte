@@ -34,6 +34,7 @@ pub fn venue_starting_positions(
         | VenueConfig::HelloTrade(_)
         | VenueConfig::Hyperliquid(_)
         | VenueConfig::Lighter(_)
+        | VenueConfig::Qfex(_)
         | VenueConfig::Travix(_) => AccountRead::Position,
         VenueConfig::Extended(venue)
             if venue
@@ -132,6 +133,9 @@ pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     if let VenueConfig::Coinbase(venue) = config {
         strategy_key::from_env_named(config.private_key_env())?;
         return crate::coinbase::coinbase_api_key_name(venue);
+    }
+    if let VenueConfig::Qfex(venue) = config {
+        return crate::qfex::qfex_account_label(venue);
     }
     let key_address = strategy_key::from_env_named(config.private_key_env())
         .and_then(|key| strategy_key::address(&key))?;

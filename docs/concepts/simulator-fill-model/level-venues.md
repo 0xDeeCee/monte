@@ -47,7 +47,7 @@ Venues send their levels one of two ways:
 
 | Kind | Venues | Each book message |
 | --- | --- | --- |
-| Images | Binance (20-level partial stream), HelloTrade, Hyperliquid | Every level the venue shows |
+| Images | Binance (20-level partial stream), HelloTrade, Hyperliquid, QFEX | Every level the venue shows |
 | Changes | Binance (diff-depth stream), Bitget, Bybit, Coinbase, Extended, Gate, Kraken, Lighter, OKX, Polymarket | The new quantity of each level that moved, after the whole book once on subscribe. Binance, Bitget, Bybit, Extended, Gate, Kraken, and Polymarket also send an image every minute. |
 
 Binance's recorder has used the diff-depth stream since 2026-10-28; older

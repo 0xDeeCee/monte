@@ -129,6 +129,19 @@ pub fn bybit_order_rules(
     )
 }
 
+/// QFEX: whole steps of `quantity_step` and at least `min_quantity`, matching
+/// what `recorded_size_rules` gives simulation.
+pub fn qfex_order_rules(
+    definition: &monte_venues::qfex::MarketDefinition,
+) -> Result<OrderSizeRules, String> {
+    step_order_rules(
+        "quantity_step",
+        &definition.quantity_step,
+        &definition.min_quantity,
+        &None,
+    )
+}
+
 /// Travix: whole steps of `quantity_step`, at least `min_quantity`, and worth
 /// at least `min_notional`, matching what `recorded_size_rules` gives
 /// simulation.

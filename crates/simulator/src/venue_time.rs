@@ -43,6 +43,10 @@ use std::collections::BTreeMap;
 /// - **Pyth Pro:** a price feed, not a venue to trade on; its venue time is
 ///   when publishers last moved the price, which lags its tick time by the
 ///   whole carry-forward while a market is closed.
+/// - **QFEX:** `level2` snapshots are pulsed every 500 ms with ~45 ms higher
+///   publish latency than real-time `trade` prints, so trades can arrive before
+///   an L2 snapshot carrying an earlier venue timestamp; deferred until
+///   multi-hour recordings characterize clock stability.
 /// - **Travix:** `v1_orderbook` snapshots and deltas carry no venue timestamp
 ///   (only `v1_trades` carries a `timestamp`), so receive time is the only
 ///   common clock across book and trades.
@@ -73,6 +77,7 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
         | SourceExchange::Kuru2
         | SourceExchange::Perpl
         | SourceExchange::Polymarket
+        | SourceExchange::Qfex
         | SourceExchange::Crystal
         | SourceExchange::Univ3
         | SourceExchange::Univ4

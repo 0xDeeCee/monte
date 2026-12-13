@@ -28,6 +28,7 @@ mod polymarket;
 #[cfg(feature = "profiling")]
 mod profile;
 mod pyth;
+mod qfex;
 mod receive_time;
 pub(crate) mod recorded_markets;
 pub(crate) mod segments;
@@ -83,6 +84,7 @@ use num_traits::ToPrimitive;
 use okx::OkxHistoricalSource;
 use polymarket::PolymarketHistoricalSource;
 use pyth::PythHistoricalSource;
+use qfex::QfexHistoricalSource;
 use receive_time::ReceiveClock;
 use travix::TravixHistoricalSource;
 use upbit::UpbitHistoricalSource;
@@ -505,6 +507,7 @@ impl HistoricalMarketDataReader {
             "ATLAS" => load!(AtlasHistoricalSource),
             "LIGHTER" => load!(LighterHistoricalSource),
             "HELLOTRADE" => load!(HelloTradeHistoricalSource),
+            "QFEX" => load!(QfexHistoricalSource),
             "TRAVIX" => TravixHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,

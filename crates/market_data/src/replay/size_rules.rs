@@ -38,7 +38,8 @@ pub struct RecordedSizeRules {
 /// - Hyperliquid: its size decimals;
 /// - ATLAS: its lot size, minimum order size, and minimum order notional;
 /// - Lighter: its size decimals, and, from definition schema 2, its minimum
-///   quantity and minimum order value.
+///   quantity and minimum order value;
+/// - QFEX: its `quantity_step` and `min_quantity`.
 ///
 /// A limit a venue's older segments were recorded without is absent.
 pub fn recorded_size_rules(
@@ -111,6 +112,7 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
         "BYBIT" if monte_core::is_perp_symbol(symbol) => ("bybit/linear/events", bybit_rules),
         "BYBIT" => ("bybit/spot/events", bybit_rules),
         "COINBASE" => ("coinbase/events", coinbase_rules),
+        "QFEX" => ("qfex/events", qfex_rules),
         "TRAVIX" => ("travix/events", travix_rules),
         "EXTENDED" if monte_core::is_perp_symbol(symbol) => {
             ("extended/perp/events", extended_rules)
@@ -225,6 +227,11 @@ fn hellotrade_rules(definition: &Value) -> Result<RecordedSizeRules> {
         min_notional: None,
         min_quantity: decimal_field(definition, "min_quantity")?,
     })
+}
+
+/// Whole steps of `quantity_step` and `min_quantity` from QFEX's `MarketDefinition`.
+fn qfex_rules(definition: &Value) -> Result<RecordedSizeRules> {
+    step_and_min_rules(definition, "quantity_step", "min_quantity", "min_notional")
 }
 
 /// Whole steps of `quantity_step`, `min_notional`, and `min_quantity`, all
@@ -510,6 +517,14 @@ mod tests {
                 min_quantity: None,
             })
         );
+        assert_eq!(
+            recorded_size_rules(&root, "QFEX.AAPLUSDP").unwrap(),
+            Some(RecordedSizeRules {
+                size_units: Some(1_000.0),
+                min_notional: None,
+                min_quantity: Some(0.01),
+            })
+        );
     }
 
     #[test]
@@ -520,8 +535,8 @@ mod tests {
             base_asset(&RecordedMarket::Definition(definition)).as_deref(),
             Some("MON")
         );
-        // The checked-in KURU2 and PERPL.MONAUSDP headers name their base asset;
-        // PERPL.BTCAUSDP is a legacy sidecar with no header definition.
+        // The checked-in KURU2, PERPL.MONAUSDP, and QFEX.AAPLUSDP headers name
+        // their base asset; PERPL.BTCAUSDP is a legacy sidecar with no header definition.
         assert_eq!(
             recorded_base_asset(&root, "KURU2.MONUSDC").unwrap().as_deref(),
             Some("MON")
@@ -529,6 +544,10 @@ mod tests {
         assert_eq!(
             recorded_base_asset(&root, "PERPL.MONAUSDP").unwrap().as_deref(),
             Some("MON")
+        );
+        assert_eq!(
+            recorded_base_asset(&root, "QFEX.AAPLUSDP").unwrap().as_deref(),
+            Some("AAPL")
         );
         assert_eq!(recorded_base_asset(&root, "PERPL.BTCAUSDP").unwrap(), None);
         assert_eq!(recorded_base_asset(&root, "KURU2.NONEUSDC").unwrap(), None);

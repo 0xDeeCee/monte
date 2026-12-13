@@ -63,6 +63,7 @@ BUSY_POLL_RECORDERS = frozenset(
         "lighter_recorder",
         "okx_recorder",
         "polymarket_recorder",
+        "qfex_recorder",
         "travix_recorder",
         "upbit_recorder",
     }

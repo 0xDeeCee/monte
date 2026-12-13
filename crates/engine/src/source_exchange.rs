@@ -26,6 +26,7 @@ pub enum SourceExchange {
     Okx,
     Perpl,
     Polymarket,
+    Qfex,
     Crystal,
     HelloTrade,
     Travix,
@@ -80,6 +81,7 @@ impl SourceExchange {
             Some(("OKX", _)) => Self::Okx,
             Some(("PERPL", _)) => Self::Perpl,
             Some(("POLYMARKET", _)) => Self::Polymarket,
+            Some(("QFEX", _)) => Self::Qfex,
             Some(("CRYSTAL", _)) => Self::Crystal,
             Some(("HELLOTRADE", _)) => Self::HelloTrade,
             Some(("TRAVIX", _)) => Self::Travix,
@@ -121,6 +123,7 @@ impl SourceExchange {
             | Self::Lighter
             | Self::Okx
             | Self::Polymarket
+            | Self::Qfex
             | Self::HelloTrade
             | Self::Travix
             | Self::Upbit
@@ -155,6 +158,7 @@ impl SourceExchange {
             | Self::Lighter
             | Self::Okx
             | Self::Polymarket
+            | Self::Qfex
             | Self::HelloTrade
             | Self::Travix
             | Self::Univ3
@@ -197,6 +201,7 @@ impl SourceExchange {
             | Self::Kuru2
             | Self::Perpl
             | Self::Polymarket
+            | Self::Qfex
             | Self::Crystal
             | Self::HelloTrade
             | Self::Upbit
@@ -216,7 +221,7 @@ impl SourceExchange {
     /// comes.
     ///
     /// This asks what the feed can count on arriving, not who sends it or how
-    /// it is tagged: Hyperliquid, HelloTrade, and Upbit send a whole book as
+    /// it is tagged: Hyperliquid, HelloTrade, QFEX, and Upbit send a whole book as
     /// every book message, Binance's diff-depth recorder, Bitget's recorder,
     /// CDC's book recorder, Extended's recorder (1-minute merged-book snapshots),
     /// Gate's OBU recorder, KuCoin's OBU recorder, the Kraken recorder,
@@ -230,7 +235,7 @@ impl SourceExchange {
     ///
     /// Only Binance, Bitget, CDC, Extended, Gate, KuCoin, Kraken, Polymarket,
     /// and Travix are held back by this. Every other venue answering true
-    /// publishes no level update for the seeding count to reach: the three
+    /// publishes no level update for the seeding count to reach: the four
     /// above send whole books alone, and an order-keyed venue's updates go
     /// through `Feed::apply_order_book_update`, which never counted. Non-MBO
     /// Databento subscriptions send a whole book as every message, so `Other`
@@ -254,6 +259,7 @@ impl SourceExchange {
             | Self::Kuru2
             | Self::Perpl
             | Self::Polymarket
+            | Self::Qfex
             | Self::Crystal
             | Self::Travix
             | Self::Univ3
@@ -282,7 +288,8 @@ impl SourceExchange {
             | Self::HelloTrade
             | Self::Kraken
             | Self::Lighter
-            | Self::Okx => true,
+            | Self::Okx
+            | Self::Qfex => true,
             // Not measured yet for ATLAS.
             Self::AftermathPerps
             | Self::Atlas

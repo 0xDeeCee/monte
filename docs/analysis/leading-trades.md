@@ -7,8 +7,10 @@ The conclusion from the sampled MON data is:
   `LIGHTER`, and `OKX`, where trades often lead the next matching book
   reduction, and for `HELLOTRADE`, measured separately on BTC (see
   [HelloTrade](#hellotrade)), `KRAKEN`, measured on each of USDC/USD,
-  BTC/USD and ETH/USD (see [Kraken](#kraken)), and `CDC`, measured on BTC spot
-  and perpetual (see [CDC](#cdc)).
+  BTC/USD and ETH/USD (see [Kraken](#kraken)), `CDC`, measured on BTC spot
+  and perpetual (see [CDC](#cdc)), and `QFEX`, where real-time `trade` prints
+  arrive 167–497 ms before the next 500 ms pulsed `level2` snapshot (see
+  [QFEX](../venues/market-data/qfex.md#trades-and-book-alignment)).
 - Leave it disabled for `COINBASE`, `EXTENDED` (see
   [Extended](../venues/market-data/extended.md#trades-and-book-alignment)),
   `GATE` (see [Gate](../venues/market-data/gate.md#trades-and-book-alignment)),

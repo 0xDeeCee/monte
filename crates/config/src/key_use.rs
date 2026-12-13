@@ -12,8 +12,8 @@ pub enum KeyUse {
     /// account nonce never moves.
     RelayIntents,
     /// Signs for an off-chain or non-EVM venue (AftermathPerps, Atlas,
-    /// Extended, HelloTrade, Hyperliquid, Lighter, Travix), whose signing nonces are not
-    /// checked against the others; it shares its key with nothing.
+    /// Extended, HelloTrade, Hyperliquid, Lighter, QFEX, Travix), whose signing
+    /// nonces are not checked against the others; it shares its key with nothing.
     Unshared,
 }
 

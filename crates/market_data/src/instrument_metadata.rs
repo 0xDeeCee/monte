@@ -32,10 +32,11 @@ struct MetadataFile {
 /// resolver refuses a market whose size `multiplier` is not 1, and so does
 /// ATLAS's, HelloTrade's
 /// refuses an instrument carrying a contract size, and Databento's records
-/// only US equity datasets, which size in shares. KURU1, KURU2, and Crystal
-/// decode a size by the base token's own precision (`size_precision`, a
-/// divisor of `10^base_decimals`), and Perpl by the perpetual's lot decimals,
-/// which count the asset.
+/// only US equity datasets, which size in shares. QFEX perpetuals state sizes
+/// directly in the base underlying unit. KURU1, KURU2, and Crystal decode a
+/// size by the base token's own precision (`size_precision`, a divisor of
+/// `10^base_decimals`), and Perpl by the perpetual's lot decimals, which count
+/// the asset.
 const BASE_UNIT_VENUES: &[&str] = &[
     monte_venues::aftermath_perps::definition::VENUE,
     monte_venues::atlas::VENUE,
@@ -59,6 +60,7 @@ const BASE_UNIT_VENUES: &[&str] = &[
     monte_venues::upbit::VENUE,
     // No sizes: each side replays at `pyth::NOMINAL_QUANTITY` base units.
     monte_venues::pyth::VENUE,
+    monte_venues::qfex::VENUE,
     monte_venues::travix::VENUE,
 ];
 

@@ -54,6 +54,7 @@ pub mod perpl;
 pub mod polymarket;
 pub mod process_lock;
 pub mod pyth;
+pub mod qfex;
 mod quantity_scaling;
 pub mod recorded_instruments;
 pub mod recorder_common;

@@ -391,6 +391,30 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             cancel_all: true,
             ..NO_ADAPTER
         },
+        // Established from QFEX API docs (`docs.qfex.com`, 2026-12):
+        // - Orders carry a unique `client_order_id` assigned before sending,
+        //   and `cancel_order` with `cancel_order_id_type: "client_order_id"`
+        //   cancels by it (enabling cancels before ACK).
+        // - `modify_order` takes the venue-assigned `order_id` (known after
+        //   ACK), replaces `order_id` on success, and rejects partially filled
+        //   orders (`CANNOT_MODIFY_PARTIAL_FILL`), so modifies are supported
+        //   without pipelining (`ModifyPipelining::None`). Rejected modifies
+        //   leave the resting order intact per QFEX error status docs (should
+        //   be verified live).
+        // - Both `LIMIT GTC` (500 ms speed bump) and `ALO GTC` (no speed bump)
+        //   are accepted, so resting orders need not be post-only.
+        // - `fill_response` and `get_user_trades` report per-fill `fee`.
+        // - `cancel_all_orders` has no symbol filter and spans the whole
+        //   account, so `cancel_all` stays false.
+        "QFEX" => VenueCapabilities {
+            client_order_ids: true,
+            modify: ModifySupport::Supported,
+            rejected_modify_keeps_parent: true,
+            modify_pipelining: ModifyPipelining::None,
+            requires_post_only: false,
+            fills_report_fees: true,
+            cancel_all: false,
+        },
         _ => NO_ADAPTER,
     }
 }
@@ -601,6 +625,16 @@ mod tests {
                 false,
                 true,
                 true,
+            ),
+            (
+                "QFEX",
+                true,
+                ModifySupport::Supported,
+                true,
+                ModifyPipelining::None,
+                false,
+                true,
+                false,
             ),
         ];
         for (
