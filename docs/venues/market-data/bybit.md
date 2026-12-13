@@ -14,7 +14,7 @@ Live-only merged multi-depth level-book and trade feed for Bybit spot and linear
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 
 ::: warning Watch out
-- **No Retail Price Improvement (RPI) orders:** none of the recorded depths include `orderbook.rpi`. RPI accounts for up to half the best-level size on BTC/ETH spot and most of it on MON, but fills only against retail orders from Bybit's own interface and cannot be taken by API orders.
+- **No Retail Price Improvement (RPI) orders:** none of the recorded depths include `orderbook.rpi` (and SBE `ob.rpi.1.sbe` drops its RPI fields, recording only normal bid/ask liquidity). RPI accounts for up to half the best-level size on BTC/ETH spot and most of it on MON, but fills only against retail orders from Bybit's own interface and cannot be taken by API orders.
 - **Pre-2026-10-29 recordings used `orderbook.50` alone with no minute images:** replay outside 15 minutes of a subscribe builds its book from level updates (`LEVEL_UPDATES_TO_SEED`) rather than seeding from a full image.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
@@ -32,9 +32,11 @@ Live-only merged multi-depth level-book and trade feed for Bybit spot and linear
 ### Book
 
 - **Venue channels:** `orderbook.<depth>.<symbol>` at depths `1`, `50`, `200`, and `1000`, plus `publicTrade.<symbol>`. Each depth sends one venue snapshot on subscribe, then level changes: 1 level every 10 ms, 50 every 20 ms, 200 every 100 ms, and 1,000 every 200 ms.
+- **Fast/deep WebSocket split:** fast channels (`orderbook.1`, `orderbook.50`, and `publicTrade`) run on a dedicated WebSocket connection separate from deep channels (`orderbook.200` and `orderbook.1000`), and the event loop polls the fast socket ahead of the deep socket. This prevents large 1,000-level venue snapshots and gap-resubscribe bursts from causing TCP head-of-line blocking on 10 ms touch updates. When only fast depths are configured (`BYBIT_ORDERBOOK_DEPTHS=1,50`), no deep connection is opened.
+- **Optional SBE fast lane (MMWS):** setting `BYBIT_SPOT_SBE_WS_URL` / `BYBIT_LINEAR_SBE_WS_URL` (e.g., `wss://<mmws-host>/v5/public-sbe/spot` or `/linear`) switches the fast connection to Bybit's binary SBE channels (`ob.rpi.1.sbe.<symbol>`, `ob.50.sbe.<symbol>`, `publicTrade.sbe.<symbol>`) with microsecond timestamps and smaller binary payloads, while keeping `orderbook.200` / `orderbook.1000` on the JSON deep connection. From `BestOBRpiEvent` (template 20000), only the normal (non-RPI) bid/ask fields are recorded.
 - **Multi-depth merging:** the recorder keeps each depth's book as sent and takes each price from the most recently generated book, by Bybit's `seq`, that reaches it (`bybit::merged_book`). It records the level changes each message makes to the merged book (~65 merged changes/s on BTC perp, 50 on ETH perp, and 12 on MON perp on 2026-10-29).
 - **Minute book images:** the recorder archives the full merged book on start, when a depth deeper than 1 restarts, and every minute (since 2026-10-29).
-- **No RPI:** no recorded depth shows Bybit's Retail Price Improvement orders. The recorder omits the separate `orderbook.rpi` stream: RPI is up to half the size at the best price on BTC and ETH spot and most of it on MON, but is not liquidity an API order can take.
+- **No RPI:** no recorded depth shows Bybit's Retail Price Improvement orders. The recorder omits the separate `orderbook.rpi` stream (and ignores the RPI fields in SBE `BestOBRpiEvent`): RPI is up to half the size at the best price on BTC and ETH spot and most of it on MON, but is not liquidity an API order can take.
 - **Engine depth cap:** replay and live strategies retain only levels within `max_book_depth_bps` of the midpoint (200 bps default); see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
 - **Observed archive book reach** (from merged recorder's minute images on 2026-10-29):
 
@@ -62,7 +64,7 @@ Live-only merged multi-depth level-book and trade feed for Bybit spot and linear
 - **Seeding:**
   - **Replay** seeds from the newest archived book image within 15 minutes before start, then replays events after it. Recordings before 2026-10-29 seed from a snapshot only within 15 minutes of a subscribe, and otherwise build the book from level updates (`LEVEL_UPDATES_TO_SEED`).
   - **Live** marks a feed valid after `LEVEL_UPDATES_TO_SEED` level updates (as on Coinbase or OKX, since pre-2026-10-29 recordings have no image to wait for). The next minute image replaces the book, so it is complete within 60 s. See [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
-- **Disconnects & backfill:** Bybit is live-only with no backfill (see [Data Backfill](../../operations/data-backfill/README.md)). The recorder exits when the connection ends, systemd restarts it, and the restart resubscribes for new venue snapshots.
+- **Disconnects & backfill:** Bybit is live-only with no backfill (see [Data Backfill](../../operations/data-backfill/README.md)). The recorder exits when either connection ends, systemd restarts it, and the restart resubscribes for new venue snapshots.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
 
 ### Recording history
@@ -112,9 +114,12 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
   | --- | --- | --- |
   | `BYBIT_CATEGORY` | *(none)* | `spot` or `linear`; required per production unit |
   | `BYBIT_ORDERBOOK_DEPTHS` | `1,50,200,1000` | Comma-separated depths to merge (`1`, `50`, `200`, `1000`); see `crates/market_data/src/bybit/merged_book.rs` |
-  | `BYBIT_SPOT_WS_URL` | `wss://stream.bybit.com/v5/public/spot` | Spot WebSocket URL |
+  | `BYBIT_SPOT_WS_URL` | `wss://stream.bybit.com/v5/public/spot` | Spot WebSocket URL (used for deep lane, and fast lane when SBE is unset) |
   | `BYBIT_LINEAR_WS_URL` | `wss://stream.bybit.com/v5/public/linear` | Linear perpetual WebSocket URL (`BYBIT_PERP_WS_URL` alias) |
-  | `BYBIT_WS_URL` | *(none)* | Fallback for both WebSocket URLs |
+  | `BYBIT_WS_URL` | *(none)* | Fallback for both JSON WebSocket URLs |
+  | `BYBIT_SPOT_SBE_WS_URL` | *(none)* | Optional Spot MMWS SBE URL (`wss://<mmws>/v5/public-sbe/spot`) for the fast lane (`1`, `50`, trades) |
+  | `BYBIT_LINEAR_SBE_WS_URL` | *(none)* | Optional Linear MMWS SBE URL (`wss://<mmws>/v5/public-sbe/linear`, `BYBIT_PERP_SBE_WS_URL` alias) for the fast lane |
+  | `BYBIT_SBE_WS_URL` | *(none)* | Fallback for both SBE WebSocket URLs |
   | `BYBIT_REST_URL` | `https://api.bybit.com` | `/v5/market/instruments-info` lookup |
 
 ### Output
@@ -130,3 +135,4 @@ MARKET_DATA_ROOT/bybit/<category>/events/<symbol>/YYYY/MM/DD/START_STOP.avro
 
 - [Bybit public orderbook stream](https://bybit-exchange.github.io/docs/v5/websocket/public/orderbook)
 - [Bybit public trade stream](https://bybit-exchange.github.io/docs/v5/websocket/public/trade)
+- [Bybit SBE market data](https://bybit-exchange.github.io/docs/v5/sbe/sbe-basic-info)

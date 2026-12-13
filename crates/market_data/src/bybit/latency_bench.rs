@@ -5,9 +5,7 @@
 //! `cargo test -p monte-market-data --release bybit_recorder_latency -- --ignored --nocapture`.
 use super::recorder_tests::with_bybit_vars;
 use super::*;
-use crate::latency_bench::{
-    STEPS, TrueBook, Window, bench_vars, fake_nats, paced_socket, price, report, size,
-};
+use crate::latency_bench::{STEPS, TrueBook, Window, bench_vars, fake_nats, price, report, size};
 use crate::test_env::run_until_done;
 use rand::{SeedableRng, rngs::StdRng};
 use std::collections::BTreeMap;
@@ -38,7 +36,7 @@ fn delta(old: &BTreeMap<i64, f64>, new: &BTreeMap<i64, f64>) -> Vec<(i64, f64)> 
     changes
 }
 
-fn stream(seed: u64) -> Vec<Vec<JsonValue>> {
+fn stream(seed: u64) -> Vec<Vec<(u16, JsonValue)>> {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut book = TrueBook::new(&mut rng);
     let mut sent: Vec<Option<Window>> = vec![None; 4];
@@ -67,22 +65,80 @@ fn stream(seed: u64) -> Vec<Vec<JsonValue>> {
                 ),
             };
             sent[index] = Some((bids, asks));
-            messages.last_mut().unwrap().push(json!({
-                "topic": format!("orderbook.{depth}.BTCUSDT"),
-                "type": message_type,
-                "ts": ts0 + step as i64 * 10,
-                "cts": ts0 + step as i64 * 10,
-                "data": {
-                    "s": "BTCUSDT",
-                    "b": levels_json(b),
-                    "a": levels_json(a),
-                    "u": update_ids[index],
-                    "seq": seq,
-                },
-            }));
+            messages.last_mut().unwrap().push((
+                depth,
+                json!({
+                    "topic": format!("orderbook.{depth}.BTCUSDT"),
+                    "type": message_type,
+                    "ts": ts0 + step as i64 * 10,
+                    "cts": ts0 + step as i64 * 10,
+                    "data": {
+                        "s": "BTCUSDT",
+                        "b": levels_json(b),
+                        "a": levels_json(a),
+                        "u": update_ids[index],
+                        "seq": seq,
+                    },
+                }),
+            ));
         }
     }
     messages
+}
+
+/// Serves the two connections `bybit_recorder` opens when merging all four
+/// depths: fast (`orderbook.1`, `orderbook.50`, `publicTrade`) and deep
+/// (`orderbook.200`, `orderbook.1000`), pacing each step a millisecond apart.
+async fn paced_split_socket(
+    steps: Vec<Vec<(u16, JsonValue)>>,
+) -> (String, crate::latency_bench::SendTimes) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let sends = crate::latency_bench::SendTimes::default();
+    let kept = sends.clone();
+    let venue = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    std::thread::spawn(move || {
+        venue.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let mut fast_ws = None;
+            let mut deep_ws = None;
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let sub = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                if sub.contains("orderbook.200.") || sub.contains("orderbook.1000.") {
+                    deep_ws = Some(socket);
+                } else {
+                    fast_ws = Some(socket);
+                }
+            }
+            let (mut fast_ws, mut deep_ws) = (fast_ws.unwrap(), deep_ws.unwrap());
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(1));
+            for step in steps {
+                tick.tick().await;
+                for (depth, message) in step {
+                    let text = message.to_string();
+                    kept.lock().unwrap().push(now_timestamp_ns().unwrap());
+                    let target = if depth <= 50 {
+                        &mut fast_ws
+                    } else {
+                        &mut deep_ws
+                    };
+                    target.send(Message::Text(text.into())).await.unwrap();
+                }
+            }
+            let _ = fast_ws.send(Message::Close(None)).await;
+            let _ = deep_ws.send(Message::Close(None)).await;
+            while fast_ws.next().await.is_some() {}
+        })
+    });
+    (url, sends)
 }
 
 #[test]
@@ -92,7 +148,7 @@ fn bybit_recorder_latency() {
     let sent: usize = steps.iter().map(Vec::len).sum();
     let runtime = crate::latency_bench::bench_runtime();
     let (nats_url, latencies) = fake_nats();
-    let (linear, sends) = runtime.block_on(paced_socket(1, steps));
+    let (linear, sends) = runtime.block_on(paced_split_socket(steps));
     with_bybit_vars(
         &runtime,
         "bybit_latency_bench",

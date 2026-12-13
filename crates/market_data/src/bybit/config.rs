@@ -8,8 +8,8 @@ use crate::recorder_common::{
     AvroCodecChoice, env_var_any, initial_lookback_env, market_data_root_env,
     parse_segment_duration_env, rest_client, run_seconds_env,
 };
-use monte_venues::bybit;
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use monte_venues::bybit;
 use std::{env, path::PathBuf};
 use tokio::time::Duration;
 
@@ -21,6 +21,10 @@ const DEFAULT_LINEAR_WS_URL: &str = "wss://stream.bybit.com/v5/public/linear";
 pub(super) struct Config {
     pub(super) spot_ws_url: String,
     pub(super) linear_ws_url: String,
+    /// Optional MMWS SBE URLs for the fast lane (`ob.rpi.1.sbe`, `ob.50.sbe`,
+    /// `publicTrade.sbe`). When unset, the fast lane uses the JSON WS URL.
+    pub(super) spot_sbe_ws_url: Option<String>,
+    pub(super) linear_sbe_ws_url: Option<String>,
     pub(super) data_dir: PathBuf,
     pub(super) run_seconds: Option<Duration>,
     pub(super) segment_duration: Option<Duration>,
@@ -53,6 +57,12 @@ impl Config {
         let linear_ws_url = env_var_any(&["BYBIT_LINEAR_WS_URL", "BYBIT_PERP_WS_URL"])
             .or(ws_url)
             .unwrap_or_else(|| DEFAULT_LINEAR_WS_URL.to_string());
+        let sbe_ws_url = non_empty_env_var_any(&["BYBIT_SBE_WS_URL"]);
+        let spot_sbe_ws_url =
+            non_empty_env_var_any(&["BYBIT_SPOT_SBE_WS_URL"]).or_else(|| sbe_ws_url.clone());
+        let linear_sbe_ws_url =
+            non_empty_env_var_any(&["BYBIT_LINEAR_SBE_WS_URL", "BYBIT_PERP_SBE_WS_URL"])
+                .or(sbe_ws_url);
         let rest_url =
             env_var_any(&["BYBIT_REST_URL"]).unwrap_or_else(|| bybit::DEFAULT_REST_URL.to_string());
         let market_data_root = market_data_root_env();
@@ -74,6 +84,8 @@ impl Config {
         Ok(Self {
             spot_ws_url,
             linear_ws_url,
+            spot_sbe_ws_url,
+            linear_sbe_ws_url,
             data_dir,
             run_seconds,
             segment_duration,
@@ -91,6 +103,30 @@ impl Config {
             BybitCategory::Linear => self.linear_ws_url.clone(),
         }
     }
+
+    pub(super) fn sbe_ws_url_for(&self, category: BybitCategory) -> Option<String> {
+        match category {
+            BybitCategory::Spot => self.spot_sbe_ws_url.clone(),
+            BybitCategory::Linear => self.linear_sbe_ws_url.clone(),
+        }
+    }
+}
+
+fn non_empty_env_var_any(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        env::var(key)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// Fast depths (`orderbook.1`, `orderbook.50`) share a dedicated low-latency
+/// connection with `publicTrade` so large 200/1000-level venue snapshots and
+/// gap-resubscribe bursts do not cause TCP head-of-line blocking on touch
+/// updates.
+pub(super) fn is_fast_depth(depth: u16) -> bool {
+    matches!(depth, 1 | 50)
 }
 
 /// The entries of the recorded instruments file: category and symbol, each
@@ -213,5 +249,41 @@ mod tests {
         );
         assert!(orderbook_depths(Some("500")).is_err());
         assert!(orderbook_depths(Some("")).is_err());
+    }
+
+    #[test]
+    fn fast_depths_are_1_and_50_only() {
+        assert!(is_fast_depth(1));
+        assert!(is_fast_depth(50));
+        assert!(!is_fast_depth(200));
+        assert!(!is_fast_depth(1000));
+    }
+
+    #[test]
+    fn sbe_env_var_lookup_skips_empty_and_whitespace_values() {
+        crate::test_env::with_env(
+            &[
+                ("BYBIT_SPOT_SBE_WS_URL", Some("   ")),
+                ("BYBIT_LINEAR_SBE_WS_URL", Some("")),
+                (
+                    "BYBIT_PERP_SBE_WS_URL",
+                    Some("wss://mmws/v5/public-sbe/linear"),
+                ),
+                (
+                    "BYBIT_SBE_WS_URL",
+                    Some("wss://mmws/v5/public-sbe/fallback"),
+                ),
+            ],
+            || {
+                let fallback = non_empty_env_var_any(&["BYBIT_SBE_WS_URL"]);
+                let spot =
+                    non_empty_env_var_any(&["BYBIT_SPOT_SBE_WS_URL"]).or_else(|| fallback.clone());
+                let linear =
+                    non_empty_env_var_any(&["BYBIT_LINEAR_SBE_WS_URL", "BYBIT_PERP_SBE_WS_URL"])
+                        .or(fallback);
+                assert_eq!(spot.as_deref(), Some("wss://mmws/v5/public-sbe/fallback"));
+                assert_eq!(linear.as_deref(), Some("wss://mmws/v5/public-sbe/linear"));
+            },
+        );
     }
 }
