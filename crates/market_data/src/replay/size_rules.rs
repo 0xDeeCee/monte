@@ -36,6 +36,7 @@ pub struct RecordedSizeRules {
 /// - HelloTrade: its quantity step (else `10^-quantity_precision`) and
 ///   minimum quantity;
 /// - Hyperliquid: its size decimals;
+/// - ATLAS: its lot size, minimum order size, and minimum order notional;
 /// - Lighter: its size decimals, and, from definition schema 2, its minimum
 ///   quantity and minimum order value.
 ///
@@ -96,6 +97,8 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
         "CRYSTAL" => ("crystal/incremental", crystal_rules),
         "HELLOTRADE" => ("hellotrade/events", hellotrade_rules),
         "HYPERLIQUID" => ("hyperliquid/events", hyperliquid_rules),
+        "ATLAS" if monte_core::is_perp_symbol(symbol) => ("atlas/perp/events", atlas_rules),
+        "ATLAS" => ("atlas/spot/events", atlas_rules),
         "LIGHTER" if monte_core::is_perp_symbol(symbol) => ("lighter/perp/events", lighter_rules),
         "LIGHTER" => ("lighter/spot/events", lighter_rules),
         "KRAKEN" => ("kraken/events", kraken_rules),
@@ -264,6 +267,36 @@ fn extended_rules(definition: &Value) -> Result<RecordedSizeRules> {
     Ok(RecordedSizeRules {
         size_units,
         min_notional: None,
+        min_quantity,
+    })
+}
+
+/// Whole lots of `lot_size`, `min_order_size`, and `min_order_notional`,
+/// each decimal text. A lot larger than one unit (e.g. PUMP's 100) uses
+/// fractional `size_units = 1.0 / lot`.
+fn atlas_rules(definition: &Value) -> Result<RecordedSizeRules> {
+    let lot = decimal_field(definition, "lot_size")?.context("has no lot_size")?;
+    anyhow::ensure!(
+        lot.is_finite() && lot > 0.0,
+        "lot_size {lot} is not a positive finite number"
+    );
+    let min_notional = decimal_field(definition, "min_order_notional")?
+        .map(|min| {
+            (min.is_finite() && min >= 0.0)
+                .then_some(min)
+                .with_context(|| format!("min_order_notional {min} is invalid"))
+        })
+        .transpose()?;
+    let min_quantity = decimal_field(definition, "min_order_size")?
+        .map(|min| {
+            (min.is_finite() && min >= 0.0)
+                .then_some(min)
+                .with_context(|| format!("min_order_size {min} is invalid"))
+        })
+        .transpose()?;
+    Ok(RecordedSizeRules {
+        size_units: Some(units_per_step(lot).unwrap_or(1.0 / lot)),
+        min_notional,
         min_quantity,
     })
 }
@@ -607,6 +640,21 @@ mod tests {
             Some(RecordedSizeRules::default())
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_atlas_definition_gives_its_lot_and_minimums() {
+        assert_eq!(
+            atlas_rules(&json!({"lot_size": "0.00001", "min_order_size": "0.00001",
+                                "min_order_notional": "10"}))
+            .unwrap(),
+            RecordedSizeRules {
+                size_units: Some(100_000.0),
+                min_notional: Some(10.0),
+                min_quantity: Some(0.00001),
+            }
+        );
+        assert!(atlas_rules(&json!({})).is_err());
     }
 
     #[test]
