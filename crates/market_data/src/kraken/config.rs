@@ -15,10 +15,15 @@ use tokio::time::Duration;
 
 const KRAKEN_DATA_DIR_NAME: &str = "kraken";
 const DEFAULT_WS_URL: &str = "wss://ws.kraken.com/v2";
-/// The deepest book Kraken's v2 book channel serves. USDC/USD rests a few
-/// hundred levels, so this is its whole book; BTC/USD and ETH/USD rest at
-/// the subscription, so levels fall out of it and the recorder removes them.
-const DEFAULT_BOOK_DEPTH: usize = 1000;
+/// Default book depth for Kraken's v2 `book` channel.
+///
+/// Benchmarked live (2026-12-13): `10`/`25`/`100` only reach ~1–18 bps on
+/// BTC/USD and ~2–39 bps on ETH/USD (well short of the Engine's 200 bps
+/// `max_book_depth_bps` default), whereas `500` reaches ~450–500 bps on
+/// BTC/USD, ~950–1,200 bps on ETH/USD, and 100% of USDC/USD (~125 levels/side)
+/// while halving subscribe snapshot, 1-minute image, and local BTreeMap size
+/// relative to `1000`.
+const DEFAULT_BOOK_DEPTH: usize = 500;
 const BOOK_DEPTHS: &[usize] = &[10, 25, 100, 500, 1000];
 
 #[derive(Clone)]

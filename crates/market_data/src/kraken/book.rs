@@ -54,6 +54,26 @@ impl Precision {
     }
 }
 
+/// Lightweight parsed price/quantity at the pair's precision, with no heap
+/// allocation for checksum digits. Used on the publish-before-verify hot path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedLevel {
+    pub(crate) side: Side,
+    pub(crate) price: u64,
+    /// Zero removes the level.
+    pub(crate) qty: u64,
+}
+
+impl ParsedLevel {
+    pub(crate) fn parse(side: Side, price: &str, qty: &str, precision: Precision) -> Result<Self> {
+        Ok(Self {
+            side,
+            price: precision.price(price)?,
+            qty: precision.qty(qty)?,
+        })
+    }
+}
+
 /// One level of a book message, at the pair's precision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScaledLevel {
@@ -68,17 +88,23 @@ pub(crate) struct ScaledLevel {
 
 impl ScaledLevel {
     /// A level from the text of its price and quantity.
+    #[cfg(test)]
     pub(crate) fn parse(side: Side, price: &str, qty: &str, precision: Precision) -> Result<Self> {
-        let price_value = precision.price(price)?;
-        let qty_value = precision.qty(qty)?;
-        let mut digits = checksum_digits(price, price_value);
-        digits.push_str(&checksum_digits(qty, qty_value));
-        Ok(Self {
-            side,
-            price: price_value,
-            qty: qty_value,
+        let parsed = ParsedLevel::parse(side, price, qty, precision)?;
+        Ok(Self::from_parsed(parsed, price, qty))
+    }
+
+    /// Build a checksum-bearing level from an already-parsed `(side, price, qty)`
+    /// and its raw JSON text.
+    pub(crate) fn from_parsed(parsed: ParsedLevel, price_text: &str, qty_text: &str) -> Self {
+        let mut digits = checksum_digits(price_text, parsed.price);
+        digits.push_str(&checksum_digits(qty_text, parsed.qty));
+        Self {
+            side: parsed.side,
+            price: parsed.price,
+            qty: parsed.qty,
             digits,
-        })
+        }
     }
 }
 
@@ -99,6 +125,9 @@ pub(crate) struct Book {
     /// Quantity and checksum digits, by price.
     bids: BTreeMap<u64, (u64, String)>,
     asks: BTreeMap<u64, (u64, String)>,
+    /// Cached best bid/ask for O(1) non-crossed validation before publishing.
+    best_bid: Option<u64>,
+    best_ask: Option<u64>,
 }
 
 impl Book {
@@ -108,6 +137,8 @@ impl Book {
             depth,
             bids: BTreeMap::new(),
             asks: BTreeMap::new(),
+            best_bid: None,
+            best_ask: None,
         }
     }
 
@@ -115,10 +146,52 @@ impl Book {
         self.precision
     }
 
+    /// Returns `true` iff applying `levels` to the current non-crossed book is
+    /// guaranteed to leave the book non-crossed (`best_bid < best_ask`).
+    ///
+    /// Any update that crosses within itself or touches/crosses the opposite
+    /// side's cached top-of-book returns `false`, so the caller falls back to
+    /// mutating the local book and verifying CRC32 before publishing.
+    pub(crate) fn is_non_crossed_update(&self, levels: &[ParsedLevel]) -> bool {
+        let mut max_new_bid: Option<u64> = None;
+        let mut min_new_ask: Option<u64> = None;
+        for level in levels {
+            if level.qty == 0 {
+                continue;
+            }
+            match level.side {
+                Side::Buy => {
+                    max_new_bid = Some(max_new_bid.map_or(level.price, |b| b.max(level.price)));
+                }
+                Side::Sell => {
+                    min_new_ask = Some(min_new_ask.map_or(level.price, |a| a.min(level.price)));
+                }
+            }
+        }
+        if let (Some(bid), Some(ask)) = (max_new_bid, min_new_ask)
+            && bid >= ask
+        {
+            return false;
+        }
+        if let (Some(bid), Some(best_ask)) = (max_new_bid, self.best_ask)
+            && bid >= best_ask
+        {
+            return false;
+        }
+        if let (Some(ask), Some(best_bid)) = (min_new_ask, self.best_bid)
+            && ask <= best_bid
+        {
+            return false;
+        }
+        true
+    }
+
     /// Replace the book with a snapshot's levels.
     pub(crate) fn reset(&mut self, levels: &[ScaledLevel]) -> Vec<ScaledLevel> {
         self.bids.clear();
         self.asks.clear();
+        self.best_bid = None;
+        self.best_ask = None;
         self.apply(levels)
     }
 
@@ -154,6 +227,8 @@ impl Book {
                 digits: String::new(),
             });
         }
+        self.best_bid = self.bids.keys().next_back().copied();
+        self.best_ask = self.asks.keys().next().copied();
         dropped
     }
 
@@ -162,13 +237,13 @@ impl Book {
     /// then its quantity as sent, with the decimal point and leading zeros
     /// removed.
     pub(crate) fn checksum(&self) -> u32 {
-        let mut text = String::new();
+        let mut hasher = crc32fast::Hasher::new();
         let asks = self.asks.values().take(CHECKSUM_LEVELS);
         let bids = self.bids.values().rev().take(CHECKSUM_LEVELS);
         for (_, digits) in asks.chain(bids) {
-            text.push_str(digits);
+            hasher.update(digits.as_bytes());
         }
-        crc32fast::hash(text.as_bytes())
+        hasher.finalize()
     }
 
     /// Every level, best first, as the archive records a snapshot.
@@ -184,6 +259,14 @@ impl Book {
     }
 
     pub(crate) fn level_change(&self, level: &ScaledLevel) -> LevelChange {
+        LevelChange {
+            side: level.side,
+            price: self.precision.price_f64(level.price),
+            size: self.precision.qty_f64(level.qty),
+        }
+    }
+
+    pub(crate) fn parsed_level_change(&self, level: ParsedLevel) -> LevelChange {
         LevelChange {
             side: level.side,
             price: self.precision.price_f64(level.price),
@@ -405,5 +488,37 @@ mod tests {
         );
         assert!(verified >= 500, "verified {verified} messages");
         assert!(dropped >= 100, "dropped {dropped} levels");
+    }
+
+    #[test]
+    fn is_non_crossed_update_guards_against_crossed_diffs() {
+        let mut book = Book::new(usdc(), 10);
+        book.reset(&[
+            level(Side::Buy, 9996, 5),
+            level(Side::Sell, 9998, 5),
+        ]);
+        let parsed = |side, price, qty| ParsedLevel { side, price, qty };
+
+        // Strictly inside/behind the spread -> safe to publish before CRC32.
+        assert!(book.is_non_crossed_update(&[
+            parsed(Side::Buy, 9997, 2),
+            parsed(Side::Sell, 9999, 3),
+        ]));
+        // Removals (qty == 0) never cross.
+        assert!(book.is_non_crossed_update(&[
+            parsed(Side::Buy, 9998, 0),
+            parsed(Side::Sell, 9996, 0),
+        ]));
+        // Self-crossed within diff -> must fall back to verified path.
+        assert!(!book.is_non_crossed_update(&[
+            parsed(Side::Buy, 9997, 1),
+            parsed(Side::Sell, 9997, 1),
+        ]));
+        // Bid touching or crossing cached best ask -> must fall back.
+        assert!(!book.is_non_crossed_update(&[parsed(Side::Buy, 9998, 1)]));
+        assert!(!book.is_non_crossed_update(&[parsed(Side::Buy, 9999, 1)]));
+        // Ask touching or crossing cached best bid -> must fall back.
+        assert!(!book.is_non_crossed_update(&[parsed(Side::Sell, 9996, 1)]));
+        assert!(!book.is_non_crossed_update(&[parsed(Side::Sell, 9995, 1)]));
     }
 }

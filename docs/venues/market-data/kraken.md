@@ -5,7 +5,7 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
 | | |
 | --- | --- |
 | **Products & IDs** | Spot pairs (`KRAKEN.BTCUSD`, `KRAKEN.USDCUSD`) |
-| **Book** | CRC32-verified incremental diffs (`book`, depth 1,000) plus synthetic removals for displaced levels and 1-minute verified book images; capped at `max_book_depth_bps` (200 bps default) |
+| **Book** | CRC32-verified incremental diffs (`book`, depth 500 default) — non-crossed diffs publish live before local `BTreeMap` update + CRC32 (emitting an empty-snapshot unseed marker on mismatch) — plus synthetic removals for displaced levels and 1-minute verified book images; capped at `max_book_depth_bps` (200 bps default) |
 | **Trades vs. book** | **Trades lead** — the Engine applies each trade to the book on arrival |
 | **Per-event updates** | **Near per-event (not guaranteed 1:1)** for book (`book` sends unthrottled incremental L2 diffs with no sequence numbers); **Aggregated** for trades (average-priced per trade, batched across taker orders in WebSocket frames). |
 | **Same-event correlation** | **No** — book rows have `sourceSequence = null` (Kraken numbers no book messages), trades carry `trade_id`, and no order or match ID links trades to each other or to a book update. |
@@ -17,7 +17,7 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 
 ::: warning Watch out
-- **No sequence numbers — CRC32 checksum is the only gap check:** Kraken numbers no book message; the recorder verifies every update's top-10 CRC32 checksum using exact `AssetPairs` precisions and drops any failing message before resubscribing.
+- **No sequence numbers — CRC32 checksum is the only gap check:** Kraken numbers no book message; the recorder verifies every update's top-10 CRC32 checksum using exact `AssetPairs` precisions, emitting an empty-snapshot unseed marker and resubscribing on any mismatch.
 - **Use v2 pair spelling (`BTC/USD`, not `XBT/USD`):** WebSocket v2 rejects `XBT/USD` with `Currency pair not supported` (even though REST `AssetPairs` still reports `XBT` in `altname`/`wsname`).
 - **Average trade prices & multi-taker batching:** Kraken documents each trade's price as the trade's average, and one `trade` message may batch trades from different taker orders (up to 17 on BTC).
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
@@ -36,17 +36,15 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
 
 ### Book
 
-- **Venue channels:** `book` (depth 1,000 by default via `KRAKEN_BOOK_DEPTH`: `10`, `25`, `100`, `500`, or `1000`) and `trade` on the public spot WebSocket v2 endpoint (`wss://ws.kraken.com/v2`).
-- **Checksummed incremental updates:** `book` sends one venue snapshot on subscribe, then level changes (one or two levels per message, each the new aggregate quantity at a price, `0` removing it). Because Kraken numbers no book message, the recorder checks every message's CRC32 checksum of the top 10 levels per side and archives and publishes only verified messages.
-- **Levels pushed out of depth:** Kraken does not send a removal for a level pushed outside the subscribed depth, so the recorder synthesizes one. `USDC/USD` rests a few hundred levels so this adds nothing there; `BTC/USD` and `ETH/USD` rest the full 1,000 levels per side, and about a third of messages displace a level. A replayed book matches the one the recorder verified.
+- **Venue channels:** `book` (depth `500` by default via `KRAKEN_BOOK_DEPTH`: `10`, `25`, `100`, `500`, or `1000`) and `trade` on the public spot WebSocket v2 endpoint (`wss://ws.kraken.com/v2`).
+- **Publish-before-CRC32 for non-crossed diffs:** `book` sends one venue snapshot on subscribe, then level changes (one or two levels per message, each the new aggregate quantity at a price, `0` removing it). Snapshots and diffs that touch or cross the cached opposite top-of-book are applied to the local `BTreeMap` and CRC32-verified before publishing. Non-crossed incremental diffs for a synced book are published live to NATS immediately before local `BTreeMap` mutation, checksum-digit formatting, and CRC32 verification; on the rare checksum mismatch, the recorder immediately emits an empty-snapshot unseed marker (live and archived) and resubscribes the pair.
+- **Why `KRAKEN_BOOK_DEPTH=500` and no `ticker (bbo)` arbitration** (live WS v2 benchmark on 2026-12-13 across `BTC/USD`, `ETH/USD`, and `USDC/USD`):
+  - `ticker` (`event_trigger: "bbo"`) carries the exact same microsecond venue timestamp as `book` (`0.00 ms` delta at p10/p50/p90/p99) and arrives *after* `book` on the same WebSocket even when subscribed first (`book` leads at p50 by `+0.01 ms`, `ticker` leads only `0.1–0.3%`), so arbitrating `ticker` adds bandwidth with zero latency gain.
+  - `depth=10` (0.7–1.4 bps BTC, 1.5–2.9 bps ETH), `depth=25` (2.5 bps BTC, 3.2–5.9 bps ETH), and `depth=100` (10.6–17.6 bps BTC, 33.7–39.1 bps ETH) are all much shallower than the Engine's 200 bps `max_book_depth_bps` default while still displacing levels on ~36–40% of BTC/ETH updates. `depth=500` reaches ~454–504 bps on BTC, ~954–1,207 bps on ETH, and 100% of `USDC/USD` (~126b/103a) while halving subscribe snapshot, 1-minute image, and local `BTreeMap` size relative to `1000`.
+- **Levels pushed out of depth:** Kraken does not send a removal for a level pushed outside the subscribed depth, so the recorder synthesizes one after applying the update to its local book. `USDC/USD` rests ~100–130 levels so this adds nothing there; `BTC/USD` and `ETH/USD` rest at the subscribed depth, and about 36–40% of messages displace a tail level. A replayed book matches the one the recorder verified.
 - **Book images:** Kraken's subscribe snapshot (once verified) and a minute image of the recorder's verified book every minute.
-- **Rate:** ~123 book messages/s on BTC, 112 on ETH, and 4 on USDC (2026-11-11).
-- **Engine depth cap:** replay and live strategies retain only levels within `max_book_depth_bps` of the midpoint (200 bps default), which is much shallower than Kraken sends (and most of the `USDC/USD` tail is far outside any cap); see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
-- **Observed archive book reach** (from minute images on 2026-11-11; BTC and ETH at 13:06 UTC, `USDC/USD` from 05:29 UTC; BTC and ETH rest at the subscribed 1,000-level cap):
-
-  | BTC | ETH | USDC/USD |
-  | --- | --- | --- |
-  | 1,000 levels/side (~330 bps bid, ~900 bps ask) | 1,000 (~1,500 bps bid, ~2,050 bps ask) | ~115 bids / ~110 asks around 0.9997 midpoint; bids reach near zero and asks past $2,500,000 |
+- **Engine depth cap:** replay and live strategies retain only levels within `max_book_depth_bps` of the midpoint (200 bps default); see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
+- **Level 3 & FIX note:** For active market making on Kraken, authenticated L3 (`wss://ws-l3.kraken.com/v2`, per-order `add`/`modify`/`delete` with nanosecond matching-engine timestamps) and Kraken Unified FIX 4.4 (IP-whitelisted institutional onboarding; sticky `SenderCompID` routing, deterministic sequencing, L2/L3 market data, and cancel-on-disconnect) are the next upgrade path beyond public L2 WS v2.
 
 ### Trades and book alignment
 
@@ -64,7 +62,7 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
 
 ## Gaps and Validity
 
-- **Failed checksum:** a message that fails CRC32 verification is neither archived nor published. The recorder resubscribes the pair and ignores updates until the new snapshot resets the book. Three mismatches with no verified update between them exit the recorder with an error.
+- **Failed checksum:** a message that fails CRC32 verification is not archived. For a synced book, the recorder immediately emits an empty-snapshot unseed marker (both live and archived), resubscribes the pair, and ignores updates until the new snapshot resets the book. Three mismatches with no verified update between them exit the recorder with an error.
 - **Seeding:**
   - **Replay** seeds from the newest archived snapshot within 15 minutes before start, then replays events after it, giving a complete book from the first packet from the first recording on (the subscribe snapshot covers the minute before the first minute image).
   - **Live** waits for a book image rather than seeding from level updates, so it is complete within 60 s. See [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
@@ -109,7 +107,7 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
   | --- | --- | --- |
   | `KRAKEN_WS_URL` | `wss://ws.kraken.com/v2` | Public spot WebSocket v2 endpoint |
   | `KRAKEN_REST_URL` | `https://api.kraken.com` | `AssetPairs` lookup |
-  | `KRAKEN_BOOK_DEPTH` | `1000` | Subscribed depth: `10`, `25`, `100`, `500`, or `1000` |
+  | `KRAKEN_BOOK_DEPTH` | `500` | Subscribed depth: `10`, `25`, `100`, `500`, or `1000` |
 
 ### Output
 
@@ -125,15 +123,15 @@ MARKET_DATA_ROOT/kraken/events/<pair>/YYYY/MM/DD/START_STOP.avro
 #### Checksum
 
 - **What it covers:** a CRC32 of the 10 best asks from the lowest, then the 10 best bids from the highest, each formatted as price then quantity as sent, without the decimal point and leading zeros.
-- **How it is checked:** the recorder keeps the local book and verifies the checksum after each message, reading prices and quantities directly from the JSON text rather than a float so the digits match Kraken's.
+- **How it is checked:** the recorder keeps the local book and verifies the checksum after each message using a streaming `crc32fast::Hasher`, reading prices and quantities directly from the JSON text rather than a float so the digits match Kraken's. Non-crossed updates publish live before the local book mutation and CRC32 check, emitting an empty-snapshot unseed marker if the check fails.
 - **Precisions:** `pair_decimals` and `lot_decimals` read from `AssetPairs` at startup and written into each segment's `market_definition`. Any value with more decimals is rejected.
 
 #### Archived rows
 
-- **`Snapshot`:** Kraken's snapshot on subscribe (once verified), plus every minute a `Snapshot` imaging the verified book (stamped when written) that replay seeds from.
-- **`L2Update`:** a verified update containing its levels as sent, followed by a synthetic zero-size removal for each level pushed outside the subscribed depth.
+- **`Snapshot`:** Kraken's snapshot on subscribe (once verified), an empty-snapshot unseed marker on a checksum mismatch while synced, and every minute a `Snapshot` imaging the verified book (stamped when written) that replay seeds from.
+- **`L2Update`:** a verified update containing its levels as sent, plus a follow-up `L2Update` with synthetic zero-size removals for any levels pushed outside the subscribed depth.
 - **`Trade`:** one row per trade, keyed by Kraken's trade ID.
-- **Failed checksum:** writes no row.
+- **Failed checksum:** writes an empty-snapshot unseed marker (when synced) and drops the unverified diff.
 :::
 
 ### Venue documentation

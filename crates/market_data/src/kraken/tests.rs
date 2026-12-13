@@ -221,9 +221,11 @@ fn replay_archive(root: &std::path::Path, instrument: &str, scale: f64) -> Repla
     }
 }
 
-/// A message whose checksum does not match is not archived or published,
-/// and neither is anything after it until the snapshot the resubscribe
-/// brings.
+/// A non-crossed update is published optimistically before BTreeMap mutation
+/// and CRC32 verification; when its checksum fails, the recorder immediately
+/// emits an empty-snapshot unseed marker (live and archived), drops subsequent
+/// updates until the resubscribe snapshot arrives, and exits after 3
+/// consecutive mismatches.
 #[test]
 fn a_checksum_mismatch_drops_the_book_until_a_new_snapshot() {
     let root = temp_root("mismatch");
@@ -240,9 +242,15 @@ fn a_checksum_mismatch_drops_the_book_until_a_new_snapshot() {
             .unwrap();
         assert_eq!(app.markets[PAIR].live.sequences_taken(), 1);
 
+        // Non-crossed update publishes optimistically (seq 1), fails CRC32,
+        // and immediately emits an empty-snapshot unseed marker (seq 2).
         app.handle_text(&corrupted, now_timestamp_ns().unwrap())
             .unwrap();
-        assert_eq!(app.markets[PAIR].live.sequences_taken(), 1, "not archived");
+        assert_eq!(
+            app.markets[PAIR].live.sequences_taken(),
+            3,
+            "optimistic diff + immediate unseed snapshot"
+        );
         assert!(!app.markets[PAIR].synced);
         assert_eq!(app.resubscribe, vec![PAIR.to_string()]);
 
@@ -250,20 +258,20 @@ fn a_checksum_mismatch_drops_the_book_until_a_new_snapshot() {
             .unwrap();
         assert_eq!(
             app.markets[PAIR].live.sequences_taken(),
-            1,
+            3,
             "waiting for a snapshot"
         );
         app.write_due_images(i64::MAX).unwrap();
         assert_eq!(
             app.markets[PAIR].live.sequences_taken(),
-            1,
+            3,
             "no image of a lost book"
         );
 
         app.handle_text(snapshot, now_timestamp_ns().unwrap())
             .unwrap();
         assert!(app.markets[PAIR].synced);
-        assert_eq!(app.markets[PAIR].live.sequences_taken(), 2);
+        assert_eq!(app.markets[PAIR].live.sequences_taken(), 4);
 
         // A second mismatch straight after the snapshot is still recovered
         // from; a third, with no verified update between, ends the recorder.
@@ -275,6 +283,79 @@ fn a_checksum_mismatch_drops_the_book_until_a_new_snapshot() {
             .handle_text(&corrupted, now_timestamp_ns().unwrap())
             .unwrap_err();
         assert!(error.to_string().contains("3 times"), "{error:#}");
+        app.flush_live().unwrap();
+        app.close_writers().unwrap();
+
+        // Replay sees the empty-snapshot unseed markers in the archive and
+        // never sees the unverified corrupted diffs.
+        let now = now_timestamp_ns().unwrap();
+        let packets = crate::replay::load_kraken_test_packets(
+            &root,
+            &InstrumentId::from("KRAKEN.USDCUSD"),
+            (now - 3_600_000_000_000) as u64,
+            (now + 60_000_000_000) as u64,
+        )
+        .unwrap();
+        let empty_snapshots = packets
+            .iter()
+            .flat_map(|packet| packet.updates())
+            .filter_map(|update| update.as_book_snapshot())
+            .filter(|snap| snap.bids.is_empty() && snap.asks.is_empty())
+            .count();
+        assert_eq!(
+            empty_snapshots, 3,
+            "each mismatch archives an empty-snapshot unseed marker"
+        );
+        let l2_updates = packets
+            .iter()
+            .flat_map(|packet| packet.updates())
+            .filter(|update| update.as_multi_level_book_update().is_some())
+            .count();
+        assert_eq!(l2_updates, 0, "corrupted diffs are not archived");
+    });
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A crossed diff falls back to the verified path so crossed levels are never
+/// published optimistically; if its checksum fails, only the empty-snapshot
+/// unseed marker is emitted.
+#[test]
+fn a_crossed_diff_is_never_published_optimistically() {
+    let root = temp_root("crossed-diff");
+    quiet_env(|| {
+        let mut app = test_app(&root);
+        let snapshot = MESSAGES
+            .lines()
+            .find(|line| line.contains("\"channel\":\"book\"") && line.contains("\"type\":\"snapshot\""))
+            .unwrap();
+        app.handle_text(snapshot, now_timestamp_ns().unwrap())
+            .unwrap();
+        assert_eq!(app.markets[PAIR].live.sequences_taken(), 1);
+
+        // Bid at 2.0000 crosses USDC/USD best ask (~1.0000), with a bogus checksum.
+        let crossed = serde_json::json!({
+            "channel": "book",
+            "type": "update",
+            "data": [{
+                "symbol": PAIR,
+                "bids": [{"price": 2.0000, "qty": 10.0}],
+                "asks": [],
+                "checksum": 0,
+                "timestamp": "2026-11-11T05:30:01.000000Z"
+            }]
+        })
+        .to_string();
+        app.handle_text(&crossed, now_timestamp_ns().unwrap())
+            .unwrap();
+        // Only the empty-snapshot unseed marker (seq 1) was emitted — NOT the crossed diff.
+        assert_eq!(
+            app.markets[PAIR].live.sequences_taken(),
+            2,
+            "crossed diff must not be published optimistically; only unseed marker emitted"
+        );
+        assert!(!app.markets[PAIR].synced);
+        assert_eq!(app.resubscribe, vec![PAIR.to_string()]);
+        app.flush_live().unwrap();
         app.close_writers().unwrap();
     });
     let _ = fs::remove_dir_all(&root);
@@ -625,4 +706,13 @@ fn a_silent_connection_ends_the_recorder() {
     let socket = runtime.block_on(crate::test_env::silent_socket());
     let error = run_against("kraken_silent", &socket);
     assert!(error.to_string().contains("sent nothing"), "{error:#}");
+}
+
+#[test]
+fn default_book_depth_is_500() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    with_recorder_env(&runtime, "kraken_default_depth", &["USDC/USD"], &[], |_| {
+        let config = runtime.block_on(Config::from_env()).unwrap();
+        assert_eq!(config.book_depth, 500);
+    });
 }

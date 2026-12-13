@@ -1,12 +1,15 @@
 //! The Kraken recorder: spot books and trades from Kraken's websocket v2.
 //!
 //! The book channel sends a snapshot on subscribe, then the levels that
-//! changed, each message with a checksum of the top of the book. The recorder
-//! keeps the book ([`book`]), and archives and publishes a book message only
-//! once the book it makes matches Kraken's checksum. On a mismatch it drops
-//! the message and resubscribes the pair for a new snapshot. It also writes an
-//! image of the book every minute, which replay seeds from, and a removal for
-//! every level the book drops for falling outside the subscribed depth.
+//! changed, each message carrying a CRC32 checksum of the top of the book.
+//! Snapshots and crossed diffs are applied to the local book ([`book`]) and
+//! checksum-verified before publishing. Non-crossed incremental diffs for a
+//! synced book are published live to NATS immediately before local `BTreeMap`
+//! mutation and CRC32 verification; on the rare checksum mismatch, the
+//! recorder immediately emits an empty-snapshot unseed marker and resubscribes
+//! the pair for a fresh snapshot. It also writes an image of the verified book
+//! every minute, which replay seeds from, and a removal for every level the
+//! book drops for falling outside the subscribed depth.
 //!
 //! Trades are subscribed without Kraken's snapshot of recent trades, so a
 //! reconnect does not archive trades a second time.
@@ -29,7 +32,7 @@ use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use monte_core::Side;
 use anyhow::{Context, Result, anyhow, bail};
 use apache_avro::{Codec, Schema, types::Value};
-use book::{Book, Precision, ScaledLevel};
+use book::{Book, ParsedLevel, Precision, ScaledLevel};
 use chrono::DateTime;
 use config::{Config, MarketConfig};
 use dotenvy::dotenv;
@@ -374,41 +377,98 @@ impl App {
                 // Lost its checksum; waiting for the snapshot that resets it.
                 continue;
             }
-            let levels = data.levels(market.book.precision())?;
+            let parsed = data.parsed_levels(market.book.precision())?;
+            if !message.snapshot && parsed.is_empty() {
+                continue;
+            }
+            let timestamp_ns = match data.timestamp.as_deref() {
+                Some(timestamp) => parse_time_ns(timestamp)?,
+                None => received_timestamp_ns,
+            };
+
+            // Fast path: publish non-crossed incremental diffs for a synced
+            // book immediately before BTreeMap mutation, checksum-digit
+            // formatting, and CRC32 verification. On the rare checksum
+            // mismatch, immediately emit an empty-snapshot unseed marker and
+            // resubscribe.
+            if !message.snapshot && market.book.is_non_crossed_update(&parsed) {
+                let venue_changes = parsed
+                    .iter()
+                    .map(|level| market.book.parsed_level_change(*level))
+                    .collect::<Vec<_>>();
+                let payload = KrakenPayload::L2Update {
+                    changes: venue_changes,
+                };
+                let sequence_number =
+                    market.publish_live_now(timestamp_ns, received_timestamp_ns, None, &payload);
+
+                let scaled = data.scaled_levels(&parsed);
+                let dropped = market.book.apply(&scaled);
+                let checksum = market.book.checksum();
+                if checksum != data.checksum {
+                    market.emit_unseed_snapshot(timestamp_ns, received_timestamp_ns);
+                    Self::record_checksum_mismatch(
+                        market,
+                        &mut self.resubscribe,
+                        data.symbol,
+                        checksum,
+                        data.checksum,
+                    )?;
+                    continue;
+                }
+                market.consecutive_mismatches = 0;
+                market.last_book_received_ns = Some(received_timestamp_ns);
+                market.hold_archive(
+                    sequence_number,
+                    timestamp_ns,
+                    received_timestamp_ns,
+                    None,
+                    payload,
+                );
+                if !dropped.is_empty() {
+                    let dropped_changes = dropped
+                        .iter()
+                        .map(|level| market.book.level_change(level))
+                        .collect::<Vec<_>>();
+                    market.append_event(
+                        timestamp_ns,
+                        received_timestamp_ns,
+                        None,
+                        KrakenPayload::L2Update {
+                            changes: dropped_changes,
+                        },
+                    )?;
+                }
+                continue;
+            }
+
+            // Verified path: snapshots and updates that touch/cross the cached
+            // opposite top-of-book are applied and CRC32-verified before
+            // publishing.
+            let scaled = data.scaled_levels(&parsed);
             let dropped = if message.snapshot {
-                market.book.reset(&levels)
+                market.book.reset(&scaled)
             } else {
-                market.book.apply(&levels)
+                market.book.apply(&scaled)
             };
             let checksum = market.book.checksum();
             if checksum != data.checksum {
-                market.consecutive_mismatches += 1;
-                if market.consecutive_mismatches >= MAX_CONSECUTIVE_MISMATCHES {
-                    bail!(
-                        "{VENUE} {} book failed its checksum {} times without a verified \
-                         update between",
-                        data.symbol,
-                        market.consecutive_mismatches
-                    );
+                if market.synced {
+                    market.emit_unseed_snapshot(timestamp_ns, received_timestamp_ns);
                 }
-                eprintln!(
-                    "{VENUE} {} book checksum {checksum} does not match Kraken's {}; \
-                     dropping the book until a new snapshot",
-                    data.symbol, data.checksum
-                );
-                market.synced = false;
-                market.last_book_received_ns = None;
-                self.resubscribe.push(data.symbol);
+                Self::record_checksum_mismatch(
+                    market,
+                    &mut self.resubscribe,
+                    data.symbol,
+                    checksum,
+                    data.checksum,
+                )?;
                 continue;
             }
             if !message.snapshot {
                 market.consecutive_mismatches = 0;
             }
             market.last_book_received_ns = Some(received_timestamp_ns);
-            let timestamp_ns = match data.timestamp.as_deref() {
-                Some(timestamp) => parse_time_ns(timestamp)?,
-                None => received_timestamp_ns,
-            };
             let payload = if message.snapshot {
                 market.synced = true;
                 if market.next_image_ns.is_none() {
@@ -417,7 +477,7 @@ impl App {
                 let (bids, asks) = market.book.image();
                 KrakenPayload::Snapshot { bids, asks }
             } else {
-                let changes = levels
+                let changes = scaled
                     .iter()
                     .chain(&dropped)
                     .map(|level| market.book.level_change(level))
@@ -429,6 +489,31 @@ impl App {
             };
             market.append_event(timestamp_ns, received_timestamp_ns, None, payload)?;
         }
+        Ok(())
+    }
+
+    fn record_checksum_mismatch(
+        market: &mut MarketRuntime,
+        resubscribe: &mut Vec<String>,
+        symbol: String,
+        checksum: u32,
+        expected: u32,
+    ) -> Result<()> {
+        market.consecutive_mismatches += 1;
+        market.synced = false;
+        market.last_book_received_ns = None;
+        if market.consecutive_mismatches >= MAX_CONSECUTIVE_MISMATCHES {
+            bail!(
+                "{VENUE} {symbol} book failed its checksum {} times without a verified \
+                 update between",
+                market.consecutive_mismatches
+            );
+        }
+        eprintln!(
+            "{VENUE} {symbol} book checksum {checksum} does not match Kraken's {expected}; \
+             unseeding and resubscribing for a new snapshot"
+        );
+        resubscribe.push(symbol);
         Ok(())
     }
 
@@ -521,6 +606,63 @@ impl MarketRuntime {
         )
     }
 
+    fn publish_live_now(
+        &mut self,
+        timestamp_ns: i64,
+        received_timestamp_ns: i64,
+        source_sequence: Option<i64>,
+        payload: &KrakenPayload,
+    ) -> i64 {
+        let updates = payload.live_updates(TRADE_SIDE);
+        let sequence_number = self.live.add(
+            timestamp_ns,
+            received_timestamp_ns,
+            source_sequence,
+            updates,
+        );
+        self.live.flush();
+        sequence_number
+    }
+
+    fn hold_archive(
+        &mut self,
+        sequence_number: i64,
+        timestamp_ns: i64,
+        received_timestamp_ns: i64,
+        source_sequence: Option<i64>,
+        payload: KrakenPayload,
+    ) {
+        let event = KrakenEvent {
+            timestamp_ns,
+            received_timestamp_ns,
+            source_sequence,
+            pair: self.config.pair.clone(),
+            symbol: self.config.symbol.clone(),
+            payload,
+        };
+        self.writer.hold_with(received_timestamp_ns, move || {
+            event.to_avro(sequence_number)
+        });
+    }
+
+    /// Emit an empty book snapshot so live and replay consumers immediately
+    /// unseed the book until the resubscribe snapshot arrives.
+    fn emit_unseed_snapshot(&mut self, timestamp_ns: i64, received_timestamp_ns: i64) {
+        let payload = KrakenPayload::Snapshot {
+            bids: Vec::new(),
+            asks: Vec::new(),
+        };
+        let sequence_number =
+            self.publish_live_now(timestamp_ns, received_timestamp_ns, None, &payload);
+        self.hold_archive(
+            sequence_number,
+            timestamp_ns,
+            received_timestamp_ns,
+            None,
+            payload,
+        );
+    }
+
     fn append_event_with_live_time(
         &mut self,
         timestamp_ns: i64,
@@ -530,21 +672,13 @@ impl MarketRuntime {
         source_sequence: Option<i64>,
         payload: KrakenPayload,
     ) -> Result<()> {
-        let event = KrakenEvent {
-            timestamp_ns,
-            received_timestamp_ns,
-            source_sequence,
-            pair: self.config.pair.clone(),
-            symbol: self.config.symbol.clone(),
-            payload,
-        };
-        let updates = event.payload.live_updates(TRADE_SIDE);
+        let updates = payload.live_updates(TRADE_SIDE);
         // Batch for the live stream first: it should not wait on the archive
         // row. Every row of one envelope records its sequence number.
         let sequence_number = self.live.add(
             live_timestamp_ns,
             live_received_timestamp_ns,
-            event.source_sequence,
+            source_sequence,
             updates,
         );
         // Files segment on receive time, the clock a live strategy ran on.
@@ -552,9 +686,13 @@ impl MarketRuntime {
         // message once it returns.
         // Held until the envelope is published (`flush_live`): queueing
         // it wakes the writer thread, which the live stream must not wait on.
-        self.writer.hold_with(received_timestamp_ns, move || {
-            event.to_avro(sequence_number)
-        });
+        self.hold_archive(
+            sequence_number,
+            timestamp_ns,
+            received_timestamp_ns,
+            source_sequence,
+            payload,
+        );
         Ok(())
     }
 }
@@ -669,18 +807,42 @@ struct BookData {
 }
 
 impl BookData {
+    #[cfg(test)]
     fn levels(&self, precision: Precision) -> Result<Vec<ScaledLevel>> {
-        let side_levels = |side, levels: &[WsLevel]| {
-            levels
-                .iter()
-                .map(move |level| {
-                    ScaledLevel::parse(side, level.price.get(), level.qty.get(), precision)
-                })
-                .collect::<Result<Vec<_>>>()
-        };
-        let mut levels = side_levels(Side::Buy, &self.bids)?;
-        levels.extend(side_levels(Side::Sell, &self.asks)?);
+        let parsed = self.parsed_levels(precision)?;
+        Ok(self.scaled_levels(&parsed))
+    }
+
+    fn parsed_levels(&self, precision: Precision) -> Result<Vec<ParsedLevel>> {
+        let mut levels = Vec::with_capacity(self.bids.len() + self.asks.len());
+        for level in &self.bids {
+            levels.push(ParsedLevel::parse(
+                Side::Buy,
+                level.price.get(),
+                level.qty.get(),
+                precision,
+            )?);
+        }
+        for level in &self.asks {
+            levels.push(ParsedLevel::parse(
+                Side::Sell,
+                level.price.get(),
+                level.qty.get(),
+                precision,
+            )?);
+        }
         Ok(levels)
+    }
+
+    fn scaled_levels(&self, parsed: &[ParsedLevel]) -> Vec<ScaledLevel> {
+        let raw = self.bids.iter().chain(self.asks.iter());
+        parsed
+            .iter()
+            .zip(raw)
+            .map(|(level, raw)| {
+                ScaledLevel::from_parsed(*level, raw.price.get(), raw.qty.get())
+            })
+            .collect()
     }
 }
 
