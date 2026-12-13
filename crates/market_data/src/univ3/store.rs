@@ -1,6 +1,6 @@
 //! On-disk format for Uniswap v3 pools.
 //!
-//! Two typed Avro datasets under `{root}/univ3/`:
+//! Two typed Avro datasets under `{root}/univ3/{chain_id}/`:
 //! - `incremental/{pool_address}/{YYYY}/{MM}/{DD}/{first}_{last}.avro`: one
 //!   row per pool event, in chain order, as logged.
 //! - `snapshot/{pool_address}/{YYYY}/{MM}/{DD}/{ts}_{ts}.avro`: the pool's

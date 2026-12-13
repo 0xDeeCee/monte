@@ -71,6 +71,12 @@ pub(crate) trait OnchainReplay {
     const VENUE: &'static str;
 
     fn incremental_root(&self, root: &Path) -> PathBuf;
+    /// All directories holding incremental segments for this instrument (defaults
+    /// to `[self.incremental_root(root)]`). Used by Monad CLMM replay to read
+    /// seamlessly across legacy depth-3 and chain-scoped depth-4 archives.
+    fn incremental_roots(&self, root: &Path) -> Vec<PathBuf> {
+        vec![self.incremental_root(root)]
+    }
     /// Every record in the segment at `path`, in file order, decoded through
     /// `segments`.
     fn read_rows<'s>(&self, segments: &'s mut Segments, path: &Path) -> Result<&'s [Self::Row]>;
@@ -131,10 +137,20 @@ pub(crate) fn load_packets<V: OnchainReplay>(
         .as_mut()
         .with_context(|| format!("{} replay state was not seeded", V::VENUE))?;
 
-    let incremental_root = venue.incremental_root(root);
-    let files = discover_avro_files(&incremental_root, incremental_start, end)?;
+    let roots = venue.incremental_roots(root);
+    let mut files = Vec::new();
+    for dir in &roots {
+        files.extend(discover_avro_files(dir, incremental_start, end)?);
+    }
+    if roots.len() > 1 {
+        files.sort_by_key(|path| {
+            crate::avro_files::parse_avro_file_name(path)
+                .map(|window| (window.start_ns, window.stop_ns.unwrap_or(i64::MAX)))
+                .unwrap_or((i64::MAX, i64::MAX))
+        });
+    }
     if require_end_coverage && !continuing {
-        ensure_partition_covers_end(&incremental_root, &files, end, instrument.as_str())?;
+        ensure_partition_covers_end(&roots[0], &files, end, instrument.as_str())?;
     }
     ensure!(
         continuing || !files.is_empty() || state.last_position.is_some(),

@@ -33,6 +33,7 @@ pub(crate) struct Univ4Market {
     /// `UNIV4.<symbol>`.
     pub instrument: String,
     pub symbol: String,
+    pub chain_id: u64,
     pub pool_manager: String,
     /// The pool ID, lowercase hex: the market's directory in the archive.
     pub pool_id: String,
@@ -56,6 +57,7 @@ impl Univ4Market {
         Ok(Self {
             instrument: definition.instrument.clone(),
             symbol: definition.symbol().to_owned(),
+            chain_id: definition.chain_id,
             pool_manager: definition.pool_manager.to_ascii_lowercase(),
             pool_id: definition.pool_id.to_ascii_lowercase(),
             pool: parse_hash32(&definition.pool_id)

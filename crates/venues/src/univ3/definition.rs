@@ -10,7 +10,7 @@
 //! `UNIV3.<chain ID>.<BASE><QUOTE>_<fee>`, so the WMON/USDC pool charging
 //! 0.3% on Monad is `UNIV3.143.MONUSDC_3000`.
 
-use crate::clmm::pair_name;
+use crate::clmm::orient_pair;
 use crate::evm::abi::{address_word, uint_word};
 use crate::evm::hex::{address_hex, parse_contract_address};
 use crate::evm::market_definition::{
@@ -38,18 +38,32 @@ pub struct MarketDefinition {
     /// The pool, lowercase hex.
     pub pool_address: String,
     pub kind: MarketKind,
-    /// `token0`'s symbol, or `MON` for WMON.
+    /// The named base's symbol, or the chain's wrapped native display symbol:
+    /// `token0`'s, or `token1`'s when `inverted`.
     pub base: String,
+    /// `token0`, in pool order whatever `inverted` says.
     pub base_token: String,
-    /// `token1`'s symbol.
+    /// The named quote's symbol: `token1`'s, or `token0`'s when `inverted`.
     pub quote: String,
+    /// `token1`, in pool order whatever `inverted` says.
     pub quote_token: String,
+    /// `base_token`'s and `quote_token`'s decimals, in pool order.
     pub base_decimals: u32,
     pub quote_decimals: u32,
     /// The pool's fee, in pips.
     pub fee: u32,
     /// Liquidity can start or end only on ticks that are multiples of this.
     pub tick_spacing: i32,
+    /// `token0` has strictly higher quote priority than `token1`.
+    /// `base_token` is still `token0`, and both the book and order entry invert
+    /// the price. Omitted when false, so a straight pool's header still reads
+    /// in older readers, which deny unknown fields.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inverted: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl MarketDefinition {
@@ -93,10 +107,9 @@ pub fn resolve(
             chain.fee, chain.tick_spacing
         ));
     }
-    let name = pair_name(
+    let name = orient_pair(
         VENUE,
         chain_id,
-        &pool,
         &chain.token0,
         &chain.token1,
         chain.fee,
@@ -116,6 +129,7 @@ pub fn resolve(
         quote_decimals: chain.token1.decimals,
         fee: chain.fee,
         tick_spacing: chain.tick_spacing,
+        inverted: name.inverted,
     })
 }
 

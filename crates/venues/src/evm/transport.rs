@@ -798,8 +798,12 @@ impl RpcTransport {
                 ..
             }) = self.pending.remove(&receipt.transaction_hash)
             {
-                self.gas_spent
-                    .charge(gas_limit, receipt["effectiveGasPrice"].as_str());
+                self.gas_spent.charge_for_chain(
+                    self.chain_id,
+                    gas_limit,
+                    receipt["gasUsed"].as_str(),
+                    receipt["effectiveGasPrice"].as_str(),
+                );
             }
         }
         self.anchor = anchor;

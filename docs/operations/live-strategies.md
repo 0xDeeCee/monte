@@ -255,7 +255,7 @@ are uniform across venues:
 
 | Variable | Venues | Required | When unset |
 | --- | --- | --- | --- |
-| `STRATEGY_PRIVATE_KEY` | Kuru2, Crystal, Perpl (`direct`), Aftermath Perps, HelloTrade, Hyperliquid, Lighter, Extended, Kraken, Coinbase, Travix | Yes, or each venue's `private_key_env` (Aftermath Perps accepts Ed25519 or ML-DSA-65 `suiprivkey1...` / Base64 / 32-byte hex, plus optional `pq_private_key_env` for Hybrid multisig) | |
+| `STRATEGY_PRIVATE_KEY` | Kuru2, Crystal, Perpl (`direct`), Univ3, Univ4, Aftermath Perps, HelloTrade, Hyperliquid, Lighter, Extended, Kraken, Coinbase, Travix | Yes, or each venue's `private_key_env` (Aftermath Perps accepts Ed25519 or ML-DSA-65 `suiprivkey1...` / Base64 / 32-byte hex, plus optional `pq_private_key_env` for Hybrid multisig) | |
 | `EXTENDED_API_KEY` | Extended | Yes, or `api_key_env` | |
 | `KRAKEN_API_KEY` | Kraken | Yes, or `api_key_env` | |
 | `COINBASE_API_KEY_NAME` | Coinbase | Yes, or `api_key_name_env` | |
@@ -263,13 +263,15 @@ are uniform across venues:
 | `BINANCE_API_KEY`, `BINANCE_API_SECRET` | Binance | Yes, or `api_*_env` | |
 | `BYBIT_API_KEY`, `BYBIT_API_SECRET` | Bybit | Yes, or `api_*_env` | |
 | `PERPL_API_KEY`, `PERPL_API_SECRET` | Perpl (`forwarded`) | Yes, or `api_*_env` | |
-| `RPC_URL` | Kuru2, Crystal, Perpl, Univ3, Univ4 | Yes (`https://` required) | |
+| `RPC_URL` (or `<CHAIN>_RPC_URL`) | Kuru2, Crystal, Perpl, Univ3, Univ4 | Yes (`https://` required; `RPC_URL` on Monad, or `ETHEREUM_RPC_URL` / `HYPEREVM_RPC_URL` / `BASE_RPC_URL` / `ARBITRUM_RPC_URL` / `ELYSIUM_RPC_URL` for non-Monad Univ3/Univ4) | |
 | `RECONCILE_RPC_URL` | Kuru2 | Yes (`https://`, independent host from `RPC_URL`; optional with `--disable-kuru2-reconcile`) | |
 | `MAX_FEE_PER_GAS_WEI` | Kuru2, Crystal, Perpl, Univ3, Univ4 | No | `eth_gasPrice`, capped at 500 gwei |
 | `MAX_PRIORITY_FEE_PER_GAS_WEI` | Kuru2, Crystal, Perpl, Univ3, Univ4 | No | 2 gwei (capped at `max_fee_per_gas`) |
 
-- On-chain strategies need `STRATEGY_PRIVATE_KEY` and an `https://` `RPC_URL`
-  (Kuru2 also requires an independent `https://` `RECONCILE_RPC_URL`; Perpl
+- On-chain strategies need `STRATEGY_PRIVATE_KEY` and an `https://` RPC URL
+  (`RPC_URL` on Monad; for Univ3/Univ4 on other supported EVM chains, the
+  chain-specific `<CHAIN>_RPC_URL` variable) (Kuru2 also requires an
+  independent `https://` `RECONCILE_RPC_URL`; Perpl
   `forwarded` uses `PERPL_API_KEY`, `PERPL_API_SECRET`, and `RPC_URL`);
   HelloTrade, Hyperliquid, and Lighter strategies need only the key (on
   Lighter, the API key's private key); Extended needs `EXTENDED_API_KEY` and

@@ -31,6 +31,8 @@ use std::path::{Path, PathBuf};
 
 /// One pool, as recording and replay read it.
 pub(crate) trait ClmmPool: Clone {
+    /// EVM chain ID of the pool (used in the archive path `<root_dir>/<chain_id>/...`).
+    fn chain_id(&self) -> u64;
     /// The pool's market directory in the archive: its address or ID.
     fn dir(&self) -> &str;
     /// `<VENUE>.<symbol>`.
@@ -108,10 +110,49 @@ pub(crate) trait ClmmProtocol: 'static {
     ) -> Result<Self::Snapshot>;
     fn from_snapshot(snapshot: &Self::Snapshot) -> Result<PoolState>;
     fn snapshot_block(snapshot: &Self::Snapshot) -> i64;
+    /// Returns `timestamp_ns` of a snapshot row.
     fn snapshot_timestamp_ns(snapshot: &Self::Snapshot) -> i64;
 }
 
+/// Deserialize an optional non-null string field for recorded instrument entries.
+pub(crate) fn deserialize_non_null_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// Refuse recording when a host asserts `expected_instrument` and chain resolution disagrees.
+pub(crate) fn check_expected_instrument(
+    venue: &str,
+    native_id: &str,
+    resolved: &str,
+    expected: Option<&str>,
+) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    if expected.is_empty() || expected != expected.trim() {
+        anyhow::bail!("{venue} pool {native_id} has invalid expected_instrument {expected:?}");
+    }
+    if resolved != expected {
+        anyhow::bail!(
+            "{venue} pool {native_id} resolved to {resolved}, not expected_instrument {expected}"
+        );
+    }
+    Ok(())
+}
+
 fn partition_root<P: ClmmProtocol>(root: &Path, dataset: &str, pool: &P::Market) -> PathBuf {
+    root.join(P::ROOT_DIR)
+        .join(pool.chain_id().to_string())
+        .join(dataset)
+        .join(pool.dir())
+}
+
+fn legacy_partition_root<P: ClmmProtocol>(root: &Path, dataset: &str, pool: &P::Market) -> PathBuf {
     root.join(P::ROOT_DIR).join(dataset).join(pool.dir())
 }
 
@@ -121,6 +162,14 @@ pub(crate) fn incremental_root<P: ClmmProtocol>(root: &Path, pool: &P::Market) -
 
 pub(crate) fn snapshot_root<P: ClmmProtocol>(root: &Path, pool: &P::Market) -> PathBuf {
     partition_root::<P>(root, "snapshot", pool)
+}
+
+pub(crate) fn legacy_incremental_root<P: ClmmProtocol>(root: &Path, pool: &P::Market) -> PathBuf {
+    legacy_partition_root::<P>(root, "incremental", pool)
+}
+
+pub(crate) fn legacy_snapshot_root<P: ClmmProtocol>(root: &Path, pool: &P::Market) -> PathBuf {
+    legacy_partition_root::<P>(root, "snapshot", pool)
 }
 
 /// Every snapshot in the file at `path`.
@@ -135,6 +184,7 @@ pub(crate) fn at_block(number: u64) -> JsonValue {
 }
 
 pub(crate) struct PoolVenue<P: ClmmProtocol> {
+    chain_id: u64,
     pools: Vec<P::Market>,
     rpc: EvmRpcClient,
     markets: Vec<MarketKey>,
@@ -181,7 +231,12 @@ impl PoolStates {
 impl<P: ClmmProtocol> PoolVenue<P> {
     /// `definitions` is each pool's market definition as JSON, for its
     /// segments' headers, in the same order as `pools`.
-    pub(crate) fn new(pools: Vec<P::Market>, definitions: Vec<String>, rpc: EvmRpcClient) -> Self {
+    pub(crate) fn new(
+        chain_id: u64,
+        pools: Vec<P::Market>,
+        definitions: Vec<String>,
+        rpc: EvmRpcClient,
+    ) -> Self {
         let markets = pools
             .iter()
             .zip(definitions)
@@ -193,6 +248,7 @@ impl<P: ClmmProtocol> PoolVenue<P> {
             })
             .collect();
         Self {
+            chain_id,
             pools,
             rpc,
             markets,
@@ -226,16 +282,21 @@ impl<P: ClmmProtocol> PoolVenue<P> {
     fn archived_frontiers(&self, root: &Path) -> Result<Vec<Option<u64>>> {
         let mut frontiers = Vec::with_capacity(self.pools.len());
         for pool in &self.pools {
-            let files =
-                discover_avro_files_at_or_before(&snapshot_root::<P>(root, pool), i64::MAX)?;
-            let snapshot = match files.first() {
-                Some(path) => read_snapshots::<P>(path)?.into_iter().next_back(),
-                None => None,
-            };
-            frontiers.push(match snapshot {
-                Some(snapshot) => Some(u64::try_from(P::snapshot_block(&snapshot))?),
-                None => None,
-            });
+            let mut dirs = vec![snapshot_root::<P>(root, pool)];
+            if pool.chain_id() == monte_venues::clmm::MONAD_CHAIN_ID {
+                dirs.push(legacy_snapshot_root::<P>(root, pool));
+            }
+            let mut newest_block: Option<u64> = None;
+            for dir in dirs {
+                let files = discover_avro_files_at_or_before(&dir, i64::MAX)?;
+                if let Some(path) = files.first()
+                    && let Some(snapshot) = read_snapshots::<P>(path)?.into_iter().next_back()
+                {
+                    let block = u64::try_from(P::snapshot_block(&snapshot))?;
+                    newest_block = Some(newest_block.map_or(block, |prev| prev.max(block)));
+                }
+            }
+            frontiers.push(newest_block);
         }
         Ok(frontiers)
     }
@@ -335,6 +396,14 @@ impl<P: ClmmProtocol> OnchainVenue for PoolVenue<P> {
                 schema: P::snapshot_schema(),
             },
         }
+    }
+
+    fn archive_category(&self) -> Option<String> {
+        Some(self.chain_id.to_string())
+    }
+
+    fn legacy_archive_root(&self, root: &Path) -> Option<PathBuf> {
+        (self.chain_id == monte_venues::clmm::MONAD_CHAIN_ID).then(|| root.join(P::ROOT_DIR))
     }
 
     fn markets(&self) -> &[MarketKey] {

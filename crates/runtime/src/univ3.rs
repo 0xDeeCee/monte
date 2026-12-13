@@ -38,15 +38,18 @@ pub fn build_univ3_live_venue(
         .executor_address
         .clone()
         .ok_or(RuntimeBuildError::MissingField("venue.executor_address"))?;
+    let chain_id = venue.resolved_chain_id();
     let range_tick_spacings = venue.range_tick_spacings.unwrap_or(1);
-    let secrets = OnchainSecrets::claim("UNIV3", venue_config.private_key_env())?;
+    let secrets = OnchainSecrets::claim_for_chain("UNIV3", chain_id, venue_config.private_key_env())?;
     crate::wallet_lock::claim_account(&format!(
-        "clmm-executor-{}",
+        "clmm-executor-{chain_id}-{}",
         executor_address.to_ascii_lowercase()
     ))?;
 
     let params = fetch_params(
         &secrets.rpc_url,
+        chain_id,
+        venue.factory_address.as_deref(),
         &pool_address,
         &executor_address,
         instrument,

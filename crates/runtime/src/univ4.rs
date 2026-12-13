@@ -51,10 +51,13 @@ pub fn build_univ4_live_venue(
         .executor_address
         .clone()
         .ok_or(RuntimeBuildError::MissingField("venue.executor_address"))?;
-    let pool_manager_address = venue
-        .pool_manager_address
-        .clone()
-        .unwrap_or_else(|| default_pool_manager().to_owned());
+    let chain_id = venue.resolved_chain_id();
+    let pool_manager_address = match &venue.pool_manager_address {
+        Some(address) => address.clone(),
+        None => default_pool_manager(chain_id)
+            .map(str::to_owned)
+            .map_err(|error| RuntimeBuildError::Venue(format!("UNIV4: {error}")))?,
+    };
     let hooks_str = venue
         .hooks
         .as_deref()
@@ -75,14 +78,16 @@ pub fn build_univ4_live_venue(
     };
 
     let range_tick_spacings = venue.range_tick_spacings.unwrap_or(1);
-    let secrets = OnchainSecrets::claim("UNIV4", venue_config.private_key_env())?;
+    let secrets =
+        OnchainSecrets::claim_for_chain("UNIV4", chain_id, venue_config.private_key_env())?;
     crate::wallet_lock::claim_account(&format!(
-        "clmm-executor-{}",
+        "clmm-executor-{chain_id}-{}",
         executor_address.to_ascii_lowercase()
     ))?;
 
     let params = fetch_params(
         &secrets.rpc_url,
+        chain_id,
         &pool_manager_address,
         key,
         &executor_address,

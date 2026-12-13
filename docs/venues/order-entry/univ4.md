@@ -1,19 +1,19 @@
 # Uniswap v4 (UNIV4) Order Entry
 
-Live trading on Uniswap v4 CLMM pools on Monad (chain 143) via `MonteClmmExecutor` calling Monad's `PoolManager` (`0x188d586ddcf52439676ca21a244753fa19f9ea8e`) through `unlock` / `unlockCallback`.
+Live trading on Uniswap v4 CLMM pools across supported EVM chains (Ethereum `1`, Monad `143`, HyperEVM `999`, Base `8453`, Arbitrum One `42161`, and Elysium `99901`) via `MonteClmmExecutor` calling the configured chain's `PoolManager` (e.g. Monad's `0x188d586ddcf52439676ca21a244753fa19f9ea8e`) through `unlock` / `unlockCallback`.
 
 | | |
 | --- | --- |
-| **Products & IDs** | Monad v4 CLMM spot pools (`UNIV4.143.MONUSDC_500`, `PoolKey` fields) · hooked and dynamic-fee pools refused |
+| **Products & IDs** | Multi-chain v4 CLMM spot pools (`UNIV4.<chain ID>.<BASE><QUOTE>_<pips>`, e.g. `UNIV4.143.MONUSDC_500`, `PoolKey` fields) · hooked and dynamic-fee pools refused |
 | **Transport** | On-chain txs via `MonteClmmExecutor` (`univ4-oe` worker, `evm/live.rs`) |
-| **Auth & gas** | EOA private key + `RPC_URL` · EOA pays gas `MON` (inventory including native `MON` held in executor) |
+| **Auth & gas** | EOA private key + per-chain RPC (`RPC_URL` on Monad; `ETHEREUM_RPC_URL`, `HYPEREVM_RPC_URL`, `BASE_RPC_URL`, `ARBITRUM_RPC_URL`, `ELYSIUM_RPC_URL`) · EOA pays native gas (`MON`, `ETH`, or `HYPE`; inventory including native asset held in executor) |
 | **Order types** | IOC swaps (`v4Swap`) and post-only LP range orders (`v4PlaceLimit`, `post_only: true` required for Quoters) |
 | **Client order IDs** | Yes (pre-send `u64` `cloid` as v4 position `salt`, pre-ack cancels supported) |
 | **Native modify** | Flash-accounting atomic `v4ReplaceLimit` (nets deltas in 1 `unlock()`, refused keeps parent) |
 | **Fills** | Swaps: `SwapExecuted` receipt · LP limits: auto-burn/collect receipt |
 | **Fees** | Swaps: positive `fee_quote` · LP limits: negative `fee_quote` (maker rebate) |
-| **Position & margin** | Spot (`target_base_quantity` required); trading tokens (including native `MON`) pre-funded inside `MonteClmmExecutor` |
-| **Startup** | Sweeps pool via `v4CancelAll`; pending tx stops startup |
+| **Position & margin** | Spot (`target_base_quantity` required); trading tokens (including native `MON`/`ETH`/`HYPE`) pre-funded inside `MonteClmmExecutor` |
+| **Startup** | Resolves `chain_id` + `PoolManager`, validates `PoolKey`, sweeps pool via `v4CancelAll`; pending tx stops startup |
 | **Shutdown** | One `v4CancelAll` for the pool (`shutdown_grace_secs`: `30` s) |
 | **Dead-man switch** | None |
 | **Reconnect & recovery** | Shared `evm::live` polling (`PoolManager` `Swap` logs trigger auto-burn); fatal error runs `sweep_after_fatal` + `v4CancelAll` |
@@ -22,7 +22,7 @@ Live trading on Uniswap v4 CLMM pools on Monad (chain 143) via `MonteClmmExecuto
 ::: warning Watch out
 - **Quotes use the pre-fee pool price grid:** every `Quoter` must set `post_only: true` (enforced atomically inside `unlockCallback` via `slot0().tick`). Hooked and dynamic-fee pools are refused at startup.
 - **Auto-burn race on price reversal:** when any pool `Swap` crosses strictly past a resting range's far edge, the worker submits `v4CancelLimit` to lock in the fill. If price reverses back out before that tx lands, the fill partially or fully unwinds (accrued LP fees are still kept).
-- **Pre-funded executor custody isolates native `MON`:** trading `MON` (`currency0 == address(0)`) lives inside `MonteClmmExecutor` so EOA gas payments never drift `venue_position`.
+- **Pre-funded executor custody isolates the native gas asset:** trading native currency (`MON`, `ETH`, or `HYPE` when `currency0 == address(0)`) lives inside `MonteClmmExecutor` so EOA gas payments never drift `venue_position`.
 :::
 
 Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md) · Comparison: [Order Entry](README.md#comparison).
@@ -46,13 +46,13 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 ## Position and Margin
 
 - **Spot:** `target_base_quantity` is required; starting position = executor named-base balance − `target_base_quantity` (inverted pools return `[named_base, named_quote]` so `venue_starting_positions` always tracks the named base).
-- **Executor custody:** trading balances live in `MonteClmmExecutor` (`eth_getBalance(executor)` for native `MON` `address(0)`, `balanceOf(executor)` for ERC-20s), while EOA gas `MON` is reported separately via `native_balance`.
+- **Executor custody:** trading balances live in `MonteClmmExecutor` (`eth_getBalance(executor)` for the chain's native asset `MON`/`ETH`/`HYPE` at `address(0)`, `balanceOf(executor)` for ERC-20s), while EOA native gas is reported separately via `native_balance`.
 
 ## Startup and Shutdown
 
 Startup, before any order:
 
-1. Validates `PoolKey` against `PoolManager` via `univ4::definition::fetch_definition` (refuses hooked or dynamic-fee pools).
+1. Resolves `chain_id` (from `venue.chain_id` or the second segment of `instrument`, defaulting to `143`), reads the per-chain RPC env var (`RPC_URL`, `ETHEREUM_RPC_URL`, `HYPEREVM_RPC_URL`, `BASE_RPC_URL`, `ARBITRUM_RPC_URL`, or `ELYSIUM_RPC_URL`), and validates `PoolKey` against the chain's `PoolManager` (or `pool_manager_address` override) via `univ4::definition::fetch_definition` (refuses hooked or dynamic-fee pools).
 2. Refuses accounts with pending transactions.
 3. Sweeps any pre-existing active positions on the pool via `v4CancelAll` (`resting_at_startup`).
 
@@ -76,10 +76,13 @@ Shutdown:
 
 ## Configuration
 
+`chain_id` is optional and inferred from `UNIV4.<chain_id>.<PAIR>_<fee>` (defaulting to `143` if omitted); `pool_manager_address` optionally overrides the chain's default `PoolManager`:
+
 ```json
 {
   "type": "Univ4",
   "instrument": "UNIV4.143.MONUSDC_500",
+  "chain_id": 143,
   "tick_size": 0.00001,
   "currency0": "0x0000000000000000000000000000000000000000",
   "currency1": "0x754704bc059f8c67012fed69bc8a327a5aafb603",
@@ -96,25 +99,30 @@ Shutdown:
 | Field | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `instrument` | Yes | — | `UNIV4.<chain>.<BASE><QUOTE>_<pips>` |
-| `currency0` | Yes | — | Token0 address (`0x000...000` for native `MON`) |
+| `chain_id` | No | From `instrument` (`143`) | EVM chain ID (`1`, `143`, `999`, `8453`, `42161`, `99901`) |
+| `pool_manager_address` | No | Chain default | Optional `PoolManager` contract override |
+| `currency0` | Yes | — | Token0 address (`0x000...000` for native `MON`/`ETH`/`HYPE`) |
 | `currency1` | Yes | — | Token1 address |
 | `fee` | Yes | — | Pool fee in pips |
 | `tick_spacing` | Yes | — | Pool tick spacing |
+| `hooks` | No | `0x000...000` | Must be zero address (hooked pools are refused) |
 | `executor_address` | Yes | — | Pre-funded `MonteClmmExecutor` contract address |
 | `tick_size` | Yes | — | Strategy price step |
 | `range_tick_spacings` | No | `1` | Width of LP range orders in `tick_spacing` multiples |
+| `pending_timeout_secs` | No | Transport default | Timeout waiting on unconfirmed sent txs |
 | `target_base_quantity` | Yes | — | Executor named-base balance held when flat |
 | `shutdown_grace_secs` | No | `30` | Seconds to wait for shutdown cancels |
 | `max_order_quantity` | No | *(none)* | Optional per-order base size cap |
 | `max_order_quote_notional` | No | *(none)* | Optional per-order quote notional cap |
+| `private_key_env` | No | `STRATEGY_PRIVATE_KEY` | Env var holding the EOA signing key |
 
-- **Secrets:** EOA private key (gas `MON` only) + `RPC_URL`.
+- **Secrets:** EOA private key (native gas `MON`/`ETH`/`HYPE` only) + per-chain RPC env var (`RPC_URL` on Monad; `ETHEREUM_RPC_URL`, `HYPEREVM_RPC_URL`, `BASE_RPC_URL`, `ARBITRUM_RPC_URL`, `ELYSIUM_RPC_URL`).
 
 ## Implementation Notes
 
 | Component | Path / Value |
 | --- | --- |
-| Contract | `contracts/MonteClmmExecutor.sol` (`PoolManager`: `0x188d586ddcf52439676ca21a244753fa19f9ea8e`) |
+| Contract | `contracts/MonteClmmExecutor.sol` (chain `PoolManager` defaults in `crates/venues/src/clmm/mod.rs`, e.g. Monad `0x188d586ddcf52439676ca21a244753fa19f9ea8e`) |
 | Shared CLMM core | `crates/venues/src/clmm/{math,abi,venue,live}.rs` |
 | UNIV4 adapter & runtime | `crates/venues/src/univ4/oe.rs`, `crates/runtime/src/univ4.rs` |
 | Simulator | `QueueModel::Clmm` in `crates/simulator/src/simulator/` |

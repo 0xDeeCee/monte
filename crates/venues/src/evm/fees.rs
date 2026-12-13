@@ -43,6 +43,17 @@ pub fn rpc_url_from_env() -> Result<String, EvmError> {
     rpc_url(&process_env)
 }
 
+/// The RPC endpoint from a named environment variable (`https://` required).
+pub fn rpc_url_from_env_named(env_name: &str) -> Result<String, EvmError> {
+    rpc_url_named(&process_env, env_name)
+}
+
+/// The RPC endpoint for `chain_id`, resolved via its chain registry env var.
+pub fn rpc_url_for_chain_from_env(chain_id: u64) -> Result<String, EvmError> {
+    let chain = crate::clmm::require_chain("EVM", chain_id).map_err(EvmError::new)?;
+    rpc_url_from_env_named(chain.http_rpc_env)
+}
+
 /// An independent second RPC endpoint from `RECONCILE_RPC_URL` for in-run
 /// reconciliation. Must use `https://` and have a different origin from
 /// `primary_rpc_url`.
@@ -83,12 +94,16 @@ fn printable_scheme(scheme: &str) -> String {
 }
 
 fn rpc_url(lookup: &Lookup) -> Result<String, EvmError> {
-    let value = lookup(RPC_URL)?.ok_or_else(|| {
+    rpc_url_named(lookup, RPC_URL)
+}
+
+fn rpc_url_named(lookup: &Lookup, env_name: &str) -> Result<String, EvmError> {
+    let value = lookup(env_name)?.ok_or_else(|| {
         EvmError::new(format!(
-            "{RPC_URL} is not set; add it to the --secrets-env file"
+            "{env_name} is not set; add it to the --secrets-env file"
         ))
     })?;
-    validate_https_rpc_url(RPC_URL, &value)
+    validate_https_rpc_url(env_name, &value)
 }
 
 fn reconcile_rpc_url(lookup: &Lookup, primary_rpc_url: &str) -> Result<String, EvmError> {

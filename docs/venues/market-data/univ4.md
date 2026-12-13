@@ -1,11 +1,11 @@
 # Uniswap v4 (UNIV4) Market Data
 
-On-chain concentrated-liquidity AMM feed for Uniswap v4 pools on Monad mainnet (chain 143), drawing a 1-bp-per-level book with exact `CurveRange` pricing from PoolManager events and storage.
+On-chain concentrated-liquidity AMM feed for Uniswap v4 pools across supported EVM chains (Ethereum `1`, Monad `143`, HyperEVM `999`, Base `8453`, Arbitrum One `42161`, and Elysium `99901`), drawing a 1-bp-per-level book with exact `CurveRange` pricing from PoolManager events and storage.
 
 | | |
 | --- | --- |
-| **Products & IDs** | Monad Uniswap v4 pools (`UNIV4.143.MONUSDC_500`, `UNIV4.143.CBBTCUSDC_500`) |
-| **Chain & finality** | Monad mainnet (chain 143) · `default` records **finalized** blocks; `proposed` publishes from proposed blocks |
+| **Products & IDs** | Multi-chain Uniswap v4 pools (`UNIV4.<chain ID>.<BASE><QUOTE>_<fee>`, e.g. `UNIV4.143.MONUSDC_500`, `UNIV4.143.CBBTCUSDC_500`) |
+| **Chain & finality** | Ethereum (`1`), Monad (`143`), HyperEVM (`999`), Base (`8453`), Arbitrum One (`42161`), Elysium (`99901`) · `default` records **finalized** blocks; `proposed` publishes from proposed blocks |
 | **Book** | **Level** book drawn at replay/live from pool state (1 level/tick out to 500 ticks / ~5% either side, with `CurveRange` per level); two streams (`incremental` + 1-minute `snapshot`s) |
 | **Trades vs. book** | **Same packet** — each `Swap` emits a `TradeUpdate` (swapper's side) followed by a `MultiLevelBookUpdate` |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
@@ -39,12 +39,12 @@ Shared on-chain recording behavior (modes, windows, snapshots, resume, finalized
    "comment": "UNIV4.143.MONUSDC_500"}
   ```
 
-  Deployment validation and the recorder both refuse a key that does not hash to its `pool_id`, catching copy errors before recording starts. An optional `expected_instrument` asserts the instrument ID the recorder resolves on chain and refuses to start if it disagrees. A pool's key is in the `Initialize` event the PoolManager logged when the pool was created.
-- **Instrument ID:** `UNIV4.<chain ID>.<BASE><QUOTE>_<fee>`, by the rule in `crates/venues/src/clmm/mod.rs` shared with [UNIV3](univ3.md). The base is `currency0` and the quote `currency1` unless the pool is inverted (below), each from its token's `symbol()` uppercased with only letters and digits kept; the native token and WMON are both `MON`. The fee is the pool's LP fee in pips (millionths), so the 0.05% MON/USDC pool on Monad is `UNIV4.143.MONUSDC_500`.
-  - **Chain ID:** EIP-155 chain ID read from RPC (`eth_chainId`) and written into the market definition (`143` for Monad mainnet). Only Monad is supported — its native token and Uniswap deployments are the only ones known, so any other chain is refused at startup.
+  Deployment validation and the recorder both refuse a key that does not hash to its `pool_id`, catching copy errors before recording starts. Optional `pool_manager_address` overrides the chain's default `PoolManager`, and optional `expected_instrument` asserts the instrument ID the recorder resolves on chain and refuses to start if it disagrees. A pool's key is in the `Initialize` event the PoolManager logged when the pool was created.
+- **Instrument ID:** `UNIV4.<chain ID>.<BASE><QUOTE>_<fee>`, by the rule in `crates/venues/src/clmm/mod.rs` shared with [UNIV3](univ3.md). The base is `currency0` and the quote `currency1` unless the pool is inverted (below), each from its token's `symbol()` uppercased with only letters and digits kept (with `₮` normalized to `T`); the zero address and the chain's wrapped native token both display as the chain's native asset (`MON`, `ETH`, or `HYPE`). The fee is the pool's LP fee in pips (millionths), so the 0.05% MON/USDC pool on Monad is `UNIV4.143.MONUSDC_500`.
+  - **Chain ID:** EIP-155 chain ID read from RPC (`eth_chainId`) and written into the market definition. Supported chains are Ethereum (`1`), Monad (`143`), HyperEVM (`999`), Base (`8453`), Arbitrum One (`42161`), and Elysium (`99901`); unknown chains are refused at startup.
   - **Fee in pips:** included because a pair has one pool per fee, and expressed in pips rather than basis points because basis points can be fractional (a 9-pip pool would be 0.9 bp).
-  - **Name collisions:** a second pool that would take a name already listed (such as a WMON pool beside a native MON pool of the same fee) is refused at startup.
-- **Inverted pools are recorded and tradeable:** quote currencies have two priority tiers — USD stables (`USDC`, `AUSD`, `USDT`, `USDT0`) above `MON` (native and WMON), above everything else. When `currency0` has strictly higher quote priority than `currency1` (for example `USDC`/`cbBTC` or `MON`/memecoin, while `MON`/`USDC` stays straight), the name puts `currency1` first (`CBBTCUSDC`, `MEMEMON`). The pool key stays in address order, while the book inverts prices so the named base is `currency1`: each level's price is the reciprocal, its quantity is the `currency1` the pool trades over that tick, and both sides stay best first. Uniswap v3 still refuses inverted pools.
+  - **Name collisions:** a second pool that would take a name already listed (such as a wrapped native pool beside a native pool of the same fee) is refused at startup.
+- **Inverted pools are recorded and tradeable:** quote currencies have two priority tiers — USD stables (`USDC`, `AUSD`, `USDT`, `USDT0`, `USDE`, `USDH`) above the chain's native asset (`MON`, `ETH`, or `HYPE`, native and wrapped), above everything else. When `currency0` has strictly higher quote priority than `currency1` (for example `USDC`/`cbBTC`, `USDC`/`WETH`, or `MON`/memecoin, while `MON`/`USDC` and `WETH`/`USDC` stay straight), the name puts `currency1` first (`CBBTCUSDC`, `ETHUSDC`, `MEMEMON`). The pool key stays in address order, while the book inverts prices so the named base is `currency1`: each level's price is the reciprocal, its quantity is the `currency1` the pool trades over that tick, and both sides stay best first. Uniswap v3 uses the same orientation rule.
 - **Refused pools** (refused rather than named, so no name changes if supported later):
   - pools with hooks (whose hooks can change swap behavior);
   - pools with a dynamic fee (which only hooks can set).
@@ -170,27 +170,31 @@ Shared on-chain recorder setup: [On-chain Venue Recording](../../operations/reco
   }
   ```
 
-  `"comment"` is optional and ignored by the recorder; `"expected_instrument"` is optional and asserts the resolved instrument ID at startup. For manual runs or backfills, pass the same `{"instruments": [...]}` object via `MARKET_DATA_RECORDED_INSTRUMENTS`. Restart `monte-recorder-univ4` after changing `instruments`.
+  `"comment"` is optional and ignored by the recorder; `"pool_manager_address"` optionally overrides the chain's default `PoolManager`; `"expected_instrument"` is optional and asserts the resolved instrument ID at startup. For manual runs or backfills, pass the same `{"instruments": [...]}` object via `MARKET_DATA_RECORDED_INSTRUMENTS`. Restart `monte-recorder-<name>` after changing `instruments`.
 
 - **Chain selection & environment variables:**
-  - Every entry in `instruments` must name the same chain (deployment validation and the recorder both refuse a unit that mixes chains). That chain picks the RPC variables, and the RPC must serve that chain (`eth_chainId`) or the recorder refuses to start.
-  - `RPC_URL` means Monad's RPC. Support for another chain would read that chain's own variables (such as `ETHEREUM_RPC_URL`) via `onchain::resolve::chain_rpc`; until then any chain other than Monad (`143`) is refused.
-  - Keep RPC URLs (which may contain an API key) in `/etc/monte/monte.env`, not in the unit's `extra_env`, which deployment copies into the checked-in services config's generated example.
-  - The PoolManager contract is the chain's deployment (Monad: `0x188d586d...`).
+  - Every entry in `instruments` must name the same chain (deployment validation and the recorder both refuse a unit that mixes chains). To record another chain on the same host, add a separate recorder entry with a distinct `"name"` (for example `"univ4-base"` with `"binary": "univ4_recorder"`). That chain picks the RPC variables and default `PoolManager`, and the RPC must serve that chain (`eth_chainId`) or the recorder refuses to start.
+  - Keep RPC URLs (which may contain an API key) in `/etc/monte/monte.env`, not in the unit's `extra_env`, which deployment copies into the checked-in services config's generated example. Unknown chains are refused at startup (`onchain::resolve::chain_rpc` / `clmm::require_chain`).
 
-  | Variable | Default | Effect |
-  | --- | --- | --- |
-  | `RPC_URL` | `https://rpc.monad.xyz` | Monad HTTP JSON-RPC endpoint; must serve state at past blocks |
-  | `RPC_WEBSOCKET_URL` | `wss://rpc.monad.xyz` | Monad WebSocket endpoint for following blocks |
+  | Chain | ID | Native | UniV4 `PoolManager` | HTTP RPC Var (default) | Websocket Env Var (default) |
+  | --- | --- | --- | --- | --- | --- |
+  | Ethereum | `1` | `ETH` | `0x000000000004444c5dc75cb358380d2e3de08a90` | `ETHEREUM_RPC_URL` (`https://ethereum-rpc.publicnode.com`) | `ETHEREUM_RPC_WEBSOCKET_URL` (`—`) |
+  | Monad | `143` | `MON` | `0x188d586ddcf52439676ca21a244753fa19f9ea8e` | `RPC_URL` (`https://rpc.monad.xyz`) | `RPC_WEBSOCKET_URL` (`wss://rpc.monad.xyz`) |
+  | HyperEVM | `999` | `HYPE` | `0x12d4fd9c5dedd00ab8a0bce2cf0167bbf94b6b1f` | `HYPEREVM_RPC_URL` (`https://rpc.hyperliquid.xyz/evm`) | `HYPEREVM_RPC_WEBSOCKET_URL` (`—`) |
+  | Base | `8453` | `ETH` | `0x498581ff718922c3f8e6a244956af099b2652b2b` | `BASE_RPC_URL` (`https://mainnet.base.org`) | `BASE_RPC_WEBSOCKET_URL` (`—`) |
+  | Arbitrum One | `42161` | `ETH` | `0x360e68faccca8ca495c1b759fd9eee466db9fb32` | `ARBITRUM_RPC_URL` (`https://arb1.arbitrum.io/rpc`) | `ARBITRUM_RPC_WEBSOCKET_URL` (`—`) |
+  | Elysium | `99901` | `HYPE` | `0xe2e105d3f7209a9da11f83ccf3e7398a753823f1` | `ELYSIUM_RPC_URL` (`https://rpc.elysium.kinetiq.xyz`) | `ELYSIUM_RPC_WEBSOCKET_URL` (`—`) |
 
 ### Output
 
 ```text
 MARKET_DATA_ROOT/
   univ4/
-    incremental/<pool_id>/<YYYY>/<MM>/<DD>/<first>_<last>.avro
-    snapshot/<pool_id>/<YYYY>/<MM>/<DD>/<first>_<last>.avro
+    <chain_id>/
+      incremental/<pool_id>/<YYYY>/<MM>/<DD>/<first>_<last>.avro
+      snapshot/<pool_id>/<YYYY>/<MM>/<DD>/<first>_<last>.avro
 ```
+*(Legacy Monad archives written directly under `univ4/{incremental,snapshot}/<pool_id>/` remain readable by replay and the catalog.)*
 
 - **`incremental` (`Univ4PoolEvent`):** one row per event, with block, transaction, and log index, event type, and fields as logged. Amounts and liquidity are raw integers as decimal strings.
 - **`snapshot` (`Univ4PoolSnapshot`):** the pool's `sqrtPriceX96`, tick, active liquidity, protocol fee, and the net liquidity of every initialized tick, after a pinned block.

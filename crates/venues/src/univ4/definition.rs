@@ -24,7 +24,7 @@
 use super::{DYNAMIC_FEE_FLAG, PIPS_DENOMINATOR, PoolKey, Slot0, address_string, state_slot};
 use crate::clmm::orient_pair;
 use crate::evm::hex::hash_hex;
-use crate::evm::market_definition::{MarketKind, Token, ViewCall, fetch_token, view};
+use crate::evm::market_definition::{MarketKind, Token, ViewCall, view};
 use serde::{Deserialize, Serialize};
 
 /// The instrument ID prefix.
@@ -173,6 +173,7 @@ pub async fn fetch_definition(
     pool_manager: &str,
     key: &PoolKey,
 ) -> Result<MarketDefinition, String> {
+    let chain = crate::clmm::require_chain(VENUE, chain_id)?;
     let slot0 = fetch_slot0(call, pool_manager, &key.id()).await?;
     if !slot0.is_initialized() {
         return Err(format!(
@@ -180,8 +181,20 @@ pub async fn fetch_definition(
             hash_hex(&key.id())
         ));
     }
-    let currency0 = fetch_token(call, key.currency0).await?;
-    let currency1 = fetch_token(call, key.currency1).await?;
+    let currency0 = crate::evm::market_definition::fetch_token_with_native(
+        call,
+        key.currency0,
+        chain.native_symbol,
+        chain.native_decimals,
+    )
+    .await?;
+    let currency1 = crate::evm::market_definition::fetch_token_with_native(
+        call,
+        key.currency1,
+        chain.native_symbol,
+        chain.native_decimals,
+    )
+    .await?;
     resolve(chain_id, pool_manager, key, &currency0, &currency1)
 }
 

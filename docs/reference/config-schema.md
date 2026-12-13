@@ -184,10 +184,23 @@ Travix venue shares its key with nothing.
   `websocket_url`, `leverage`, `margin_type` (`1` isolated or `2` cross),
   `private_key_env` (default `STRATEGY_PRIVATE_KEY`), and `shutdown_grace_secs`;
   see [Travix Order Entry](../venues/order-entry/travix.md).
-- `Kuru2`, `Crystal`, `Kraken`, `Okx` spot, `Binance` spot, `Bybit` spot, and
-  `Coinbase` also take `target_base_quantity`, the base balance the account
-  holds when flat. Required to trade live: the run starts at the account's base
-  balance minus it. See
+- `Univ3`: `instrument`, `tick_size`, `pool_address`, `executor_address`,
+  `target_base_quantity`, and optionally `chain_id` (inferred from
+  `instrument`, defaulting to `143`), `factory_address`, `range_tick_spacings`,
+  `pending_timeout_secs`, `shutdown_grace_secs`, `max_order_quantity`,
+  `max_order_quote_notional`, and `private_key_env`; see
+  [UNIV3 Order Entry](../venues/order-entry/univ3.md).
+- `Univ4`: `instrument`, `tick_size`, `currency0`, `currency1`, `fee`,
+  `tick_spacing`, `executor_address`, `target_base_quantity`, and optionally
+  `chain_id` (inferred from `instrument`, defaulting to `143`),
+  `pool_manager_address`, `hooks`, `range_tick_spacings`,
+  `pending_timeout_secs`, `shutdown_grace_secs`, `max_order_quantity`,
+  `max_order_quote_notional`, and `private_key_env`; see
+  [UNIV4 Order Entry](../venues/order-entry/univ4.md).
+- `Kuru2`, `Crystal`, `Kraken`, `Okx` spot, `Binance` spot, `Bybit` spot,
+  `Coinbase`, `Univ3`, and `Univ4` also take `target_base_quantity`, the base
+  balance the account holds when flat. Required to trade live: the run starts at
+  the account's base balance minus it. See
   [Position At Startup](../operations/live-strategies.md#position-at-startup).
 - `tick_size` is venue metadata for the executable instrument; the runtime
   rounds actor order prices to valid ticks with it.

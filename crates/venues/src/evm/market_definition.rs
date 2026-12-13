@@ -111,19 +111,35 @@ pub struct Token {
 
 impl Token {
     pub fn native() -> Self {
+        Self::native_for(NATIVE_SYMBOL, NATIVE_DECIMALS)
+    }
+
+    /// Native gas token descriptor for an arbitrary EVM chain.
+    pub fn native_for(symbol: &str, decimals: u32) -> Self {
         Self {
             address: address_hex(&[0; 20]),
-            symbol: NATIVE_SYMBOL.to_owned(),
-            decimals: NATIVE_DECIMALS,
+            symbol: symbol.to_owned(),
+            decimals,
         }
     }
 }
 
 /// The token at `address`: its `symbol()` and `decimals()`, or the native
-/// token for the zero address.
+/// token (`NATIVE_SYMBOL` / `NATIVE_DECIMALS`) for the zero address.
 pub async fn fetch_token(call: &impl ViewCall, address: [u8; 20]) -> Result<Token, String> {
+    fetch_token_with_native(call, address, NATIVE_SYMBOL, NATIVE_DECIMALS).await
+}
+
+/// The token at `address`, using `(native_symbol, native_decimals)` for the
+/// zero address so non-Monad EVM chains resolve their own gas token symbol.
+pub async fn fetch_token_with_native(
+    call: &impl ViewCall,
+    address: [u8; 20],
+    native_symbol: &str,
+    native_decimals: u32,
+) -> Result<Token, String> {
     if address == [0; 20] {
-        return Ok(Token::native());
+        return Ok(Token::native_for(native_symbol, native_decimals));
     }
     let to = address_hex(&address);
     let symbol = decode_string(&view(call, &to, "symbol()", &[]).await?)
@@ -140,12 +156,20 @@ pub async fn fetch_token(call: &impl ViewCall, address: [u8; 20]) -> Result<Toke
 }
 
 /// A name part from a venue's spelling: uppercase ASCII letters and digits
-/// only, so `XAUt0` is `XAUT0` and `cbBTC` is `CBBTC`.
+/// only, normalizing Tether's `"USD₮0"` (`₮` -> `T`) so omnichain USDT0 keeps
+/// its canonical quote name (`USDT0`), while `XAUt0` is `XAUT0` and `cbBTC` is `CBBTC`.
 pub fn symbol_part(venue: &str, value: &str) -> Result<String, String> {
     let part: String = value
         .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|ch| ch.to_ascii_uppercase())
+        .filter_map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                Some(ch.to_ascii_uppercase())
+            } else if ch == '₮' {
+                Some('T')
+            } else {
+                None
+            }
+        })
         .collect();
     if part.is_empty() {
         return Err(format!("{venue} name {value:?} has no letters or digits"));
@@ -298,6 +322,7 @@ mod tests {
     #[test]
     fn name_parts_keep_letters_and_digits() {
         assert_eq!(symbol_part("TEST", "XAUt0").unwrap(), "XAUT0");
+        assert_eq!(symbol_part("TEST", "USD₮0").unwrap(), "USDT0");
         assert_eq!(symbol_part("TEST", "SOL_v2").unwrap(), "SOLV2");
         assert_eq!(symbol_part("TEST", "weETH").unwrap(), "WEETH");
         assert_eq!(symbol_part("TEST", "BRK.B").unwrap(), "BRKB");

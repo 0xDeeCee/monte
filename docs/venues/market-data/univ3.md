@@ -1,22 +1,22 @@
 # Uniswap v3 (UNIV3) Market Data
 
-On-chain concentrated-liquidity AMM feed for Uniswap v3 pools on Monad mainnet (chain 143), recorded for prices and depth using the same drawn-book model as [Uniswap v4](univ4.md).
+On-chain concentrated-liquidity AMM feed for Uniswap v3 pools across supported EVM chains (Ethereum `1`, Monad `143`, HyperEVM `999`, Base `8453`, Arbitrum One `42161`, and Elysium `99901`), recorded for prices and depth using the same drawn-book model as [Uniswap v4](univ4.md); live trading is documented in [UNIV3 Order Entry](../order-entry/univ3.md).
 
 | | |
 | --- | --- |
-| **Products & IDs** | Monad Uniswap v3 pools (`UNIV3.143.MONUSDC_3000`) |
-| **Chain & finality** | Monad mainnet (chain 143) · `default` records **finalized** blocks; `proposed` publishes from proposed blocks |
+| **Products & IDs** | Multi-chain Uniswap v3 pools (`UNIV3.<chain ID>.<BASE><QUOTE>_<fee>`, e.g. `UNIV3.143.MONUSDC_3000`) |
+| **Chain & finality** | Ethereum (`1`), Monad (`143`), HyperEVM (`999`), Base (`8453`), Arbitrum One (`42161`), Elysium (`99901`) · `default` records **finalized** blocks; `proposed` publishes from proposed blocks |
 | **Book** | **Level** book drawn from pool state (1 level/tick out to 500 ticks either side, with `CurveRange` per level); two streams (`incremental` events + 1-minute `snapshot`s) |
 | **Trades vs. book** | **Same packet** — each `Swap` emits a `TradeUpdate` (signs flipped to swapper's side) followed by a `MultiLevelBookUpdate` |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from batched `eth_getStorageAt` (auto-repairs on window-boundary mismatch); **backfillable** with an archive RPC endpoint |
-| **Simulation & trading** | Market data only (nothing trades UNIV3 pools; no simulator queue model) |
-| **Units** | Base units (`token0`; no `instrument-metadata.json` entry needed) |
+| **Simulation & trading** | CLMM fill model (no order-queue model) · [UNIV3 Order Entry](../order-entry/univ3.md) |
+| **Units** | Units of the named base (`token0`, or `token1` for an inverted pool; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | No — restart `monte-recorder-univ3` after editing `instruments` |
 
 ::: warning Watch out
-- **Read-only — not traded:** we record Uniswap v3 pools for their prices and depth only; nothing trades them.
-- **Only official Uniswap v3 pools on Monad (chain 143):** the pool's `factory()` must be Uniswap's v3 factory on Monad (`0x204faca1...`) and `getPool(token0, token1, fee)` must match it. Forks (such as PancakeSwap v3), non-Monad chains, and inverted pools where `token0` has strictly higher quote priority than `token1` under the two-tier rule (USD stables above `MON`/WMON, above other tokens — e.g. `AUSD/WMON` or `WMON/MEME`) are refused at startup.
+- **Inverted pools flip `token0`/`token1` in the book:** when `token0` has higher quote priority than `token1` under the two-tier rule (USD stables above `MON`/`ETH`/`HYPE`, above other tokens — e.g. `USDC`/`WHYPE` or `WMON`/memecoin), the pool is recorded and tradeable with `token1` as the named base and reciprocal level prices (while `base_token`/`quote_token` stay in pool order).
+- **Factory verification & overrides:** by default, the pool's `factory()` must match the chain's configured Uniswap v3 factory (`0x204faca1...` on Monad, `0x1f98431c...` on Ethereum/Arbitrum, `0x33128a8f...` on Base, `0xf0db7b58...` on HyperEVM, `0x1707327f...` on Elysium) and `getPool(token0, token1, fee)` must name it. Optional `factory_address` overrides the chain's default factory for compatible v3 forks.
 - **Swap signs are inverted in the raw archive:** v3 logs swap amounts from the pool's perspective (positive = pool received, negative = pool paid), the opposite of v4. Raw `incremental` rows preserve v3's sign; replay flips them so trade sides match the swapper's side.
 :::
 
@@ -26,11 +26,12 @@ Shared on-chain recording behavior: [On-chain Recording Engine](../../reference/
 
 ### Instruments
 
-- **Native ID:** chain ID and pool contract address (`{"chain_id": 143, "pool_address": "0x659b...", "comment": "UNIV3.143.MONUSDC_3000"}`).
-- **Instrument ID:** `UNIV3.<chain ID>.<BASE><QUOTE>_<fee>`, using the same rule as [UNIV4's naming](univ4.md#instruments) (`crates/venues/src/clmm/mod.rs`): chain ID from RPC (`143` for Monad, the only chain supported), `token0` as base, `token1` as quote, WMON named `MON`, and the fee in pips (millionths; 0.3% = `3000`). The WMON/USDC 0.3% pool on Monad is `UNIV3.143.MONUSDC_3000` (about \$0.9M/day in late November 2026; its 0.05% and 0.01% pools are nearly empty).
-- **Factory check:** the pool's `factory()` must be Uniswap's v3 factory on Monad (`0x204faca1...`, from Uniswap's deployment list), and that factory's `getPool(token0, token1, fee)` must name the pool. A fork's pool, such as PancakeSwap v3's, is refused.
-- **Refused pools:** any inverted pool where `token0` has strictly higher quote priority than `token1` under the two-tier rule (USD stables above `MON`/WMON, above other tokens — for example `AUSD/WMON` or `WMON/MEME`) is refused.
-- **Market definitions:** every segment header carries the factory, pool address, both tokens and their decimals, the fee, and the tick spacing.
+- **Native ID:** chain ID and pool contract address, optionally with `factory_address` (to override the chain's default factory) and `expected_instrument` (asserting the resolved instrument ID at startup and refusing to start if it disagrees):
+  `{"chain_id": 143, "pool_address": "0x659b...", "expected_instrument": "UNIV3.143.MONUSDC_3000", "comment": "UNIV3.143.MONUSDC_3000"}`.
+- **Instrument ID:** `UNIV3.<chain ID>.<BASE><QUOTE>_<fee>`, using the same rule as [UNIV4's naming](univ4.md#instruments) (`crates/venues/src/clmm/mod.rs`): chain ID from RPC (`1` Ethereum, `143` Monad, `999` HyperEVM, `8453` Base, `42161` Arbitrum One, `99901` Elysium), `token0` as base and `token1` as quote unless the pool is inverted (below), each chain's wrapped native token named as its native asset (`WMON` → `MON`, `WETH` → `ETH`, `WHYPE` → `HYPE`), and the fee in pips (millionths; 0.3% = `3000`). The WMON/USDC 0.3% pool on Monad is `UNIV3.143.MONUSDC_3000` (about \$0.9M/day in late November 2026; its 0.05% and 0.01% pools are nearly empty).
+- **Factory check:** by default, the pool's `factory()` must be Uniswap's v3 factory configured for that chain, and that factory's `getPool(token0, token1, fee)` must name the pool. Setting optional `factory_address` overrides the chain's default factory for compatible v3 forks.
+- **Inverted pools are recorded and tradeable:** quote currencies have two priority tiers — USD stables (`USDC`, `AUSD`, `USDT`, `USDT0`, `USDE`, `USDH`) above the chain's native asset (`MON`, `ETH`, or `HYPE`, native and wrapped), above everything else. When `token0` has strictly higher quote priority than `token1` (for example `USDC`/`WHYPE` or `WMON`/memecoin, while `WMON`/`USDC` and `WETH`/`USDC` stay straight), the name puts `token1` first (`HYPEUSDC`, `MEMEMON`). `base_token` and `quote_token` stay in pool order, and the book inverts the price so the named base is `token1`: quantities are in units of the named base.
+- **Market definitions:** every segment header carries the factory, pool address, both tokens and their decimals (kept in pool order), the fee, the tick spacing, and `inverted` (omitted when `false`).
 
 ### Book
 
@@ -96,34 +97,39 @@ Shared on-chain recorder setup: [On-chain Venue Recording](../../operations/reco
     "instruments": [
       {
         "chain_id": 143,
-        "pool_address": "0x659b...",
+        "pool_address": "0x659bd0bc4167ba25c62e05656f78043e7ed4a9da",
+        "expected_instrument": "UNIV3.143.MONUSDC_3000",
         "comment": "UNIV3.143.MONUSDC_3000"
       }
     ]
   }
   ```
 
-  `"comment"` is optional and ignored by the recorder. For manual runs or backfills, pass the same `{"instruments": [...]}` object via `MARKET_DATA_RECORDED_INSTRUMENTS`. Restart `monte-recorder-univ3` after changing `instruments`.
+  `"comment"` is optional and ignored by the recorder; `"factory_address"` optionally overrides the chain's default factory; `"expected_instrument"` optionally asserts the resolved instrument ID at startup. For manual runs or backfills, pass the same `{"instruments": [...]}` object via `MARKET_DATA_RECORDED_INSTRUMENTS`. Restart `monte-recorder-<name>` after changing `instruments`.
 
 - **Chain selection & environment variables:**
-  - Every entry in `instruments` must name the same chain (deployment validation and the recorder both refuse a unit that mixes chains). That chain selects the RPC variables, and the RPC must serve that chain (`eth_chainId`) or the recorder refuses to start.
-  - `RPC_URL` means Monad's RPC. Support for another chain would read that chain's own variables (such as `ETHEREUM_RPC_URL`) via `onchain::resolve::chain_rpc`; until then any chain other than Monad (`143`) is refused.
-  - Keep RPC URLs (which may contain an API key) in `/etc/monte/monte.env`, not in the unit's `extra_env`, which deployment copies into the checked-in services config's generated example.
-  - Listed pools must come from Uniswap's factory on the chain (Monad: `0x204faca1...`).
+  - Every entry in `instruments` must name the same chain (deployment validation and the recorder both refuse a unit that mixes chains). To record another chain on the same host, add a separate recorder entry with a distinct `"name"` (for example `"univ3-base"` with `"binary": "univ3_recorder"`). That chain selects the RPC variables and default factory, and the RPC must serve that chain (`eth_chainId`) or the recorder refuses to start.
+  - Keep RPC URLs (which may contain an API key) in `/etc/monte/monte.env`, not in the unit's `extra_env`, which deployment copies into the checked-in services config's generated example. Unknown chains are refused at startup (`onchain::resolve::chain_rpc` / `clmm::require_chain`).
 
-  | Variable | Default | Effect |
-  | --- | --- | --- |
-  | `RPC_URL` | `https://rpc.monad.xyz` | Monad HTTP JSON-RPC endpoint; must serve state at past blocks and answer JSON-RPC batches |
-  | `RPC_WEBSOCKET_URL` | `wss://rpc.monad.xyz` | Monad WebSocket endpoint for following blocks |
+  | Chain | ID | Native | UniV3 Factory | HTTP RPC Var (default) | Websocket Env Var (default) |
+  | --- | --- | --- | --- | --- | --- |
+  | Ethereum | `1` | `ETH` | `0x1f98431c8ad98523631ae4a59f267346ea31f984` | `ETHEREUM_RPC_URL` (`https://ethereum-rpc.publicnode.com`) | `ETHEREUM_RPC_WEBSOCKET_URL` (`—`) |
+  | Monad | `143` | `MON` | `0x204faca1764b154221e35c0d20abb3c525710498` | `RPC_URL` (`https://rpc.monad.xyz`) | `RPC_WEBSOCKET_URL` (`wss://rpc.monad.xyz`) |
+  | HyperEVM | `999` | `HYPE` | `0xf0db7b58379503491d857db50ac9ece64c653918` | `HYPEREVM_RPC_URL` (`https://rpc.hyperliquid.xyz/evm`) | `HYPEREVM_RPC_WEBSOCKET_URL` (`—`) |
+  | Base | `8453` | `ETH` | `0x33128a8fc17869897dce68ed026d694621f6fdfd` | `BASE_RPC_URL` (`https://mainnet.base.org`) | `BASE_RPC_WEBSOCKET_URL` (`—`) |
+  | Arbitrum One | `42161` | `ETH` | `0x1f98431c8ad98523631ae4a59f267346ea31f984` | `ARBITRUM_RPC_URL` (`https://arb1.arbitrum.io/rpc`) | `ARBITRUM_RPC_WEBSOCKET_URL` (`—`) |
+  | Elysium | `99901` | `HYPE` | `0x1707327f626496a7b5b3872e7e4d2879df7d7a9f` | `ELYSIUM_RPC_URL` (`https://rpc.elysium.kinetiq.xyz`) | `ELYSIUM_RPC_WEBSOCKET_URL` (`—`) |
 
 ### Output
 
 ```text
 MARKET_DATA_ROOT/
   univ3/
-    incremental/<pool_address>/<YYYY>/<MM>/<DD>/<first>_<last>.avro
-    snapshot/<pool_address>/<YYYY>/<MM>/<DD>/<first>_<last>.avro
+    <chain_id>/
+      incremental/<pool_address>/<YYYY>/<MM>/<DD>/<first>_<last>.avro
+      snapshot/<pool_address>/<YYYY>/<MM>/<DD>/<first>_<last>.avro
 ```
+*(Legacy Monad archives written directly under `univ3/{incremental,snapshot}/<pool_address>/` remain readable by replay and the catalog.)*
 
 - **`incremental` (`Univ3PoolEvent`):** one row per `Swap`, `Mint`, or `Burn`, with block, transaction, and log index and fields as logged. Amounts and liquidity are raw integers as decimal strings; swap amounts keep v3's pool-side sign.
 - **`snapshot` (`Univ3PoolSnapshot`):** the pool's `sqrtPriceX96`, tick, active liquidity, and the net liquidity of every initialized tick.

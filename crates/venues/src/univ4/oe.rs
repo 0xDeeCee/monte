@@ -1,4 +1,4 @@
-//! Uniswap v4 live order entry on Monad via `MonteClmmExecutor`.
+//! Multi-chain Uniswap v4 live order entry via `MonteClmmExecutor`.
 
 use crate::clmm::abi::ClmmTarget;
 use crate::clmm::live::{
@@ -7,8 +7,8 @@ use crate::clmm::live::{
 use crate::clmm::venue::{ClmmExecutionVenue, ClmmPoolParams};
 use crate::evm::hex::parse_contract_address;
 use crate::evm::rpc::JsonRpc;
-use crate::evm::transport::{MONAD_CHAIN_ID, RPC_TIMEOUT, RpcTransport};
-use crate::univ4::{MONAD_POOL_MANAGER, PoolKey, definition};
+use crate::evm::transport::{RPC_TIMEOUT, RpcTransport};
+use crate::univ4::{PoolKey, definition};
 use futures_util::FutureExt;
 use monte_core::InstrumentId;
 use monte_execution::ExecutionError;
@@ -21,6 +21,7 @@ pub type Univ4LiveVenue = ClmmLiveVenue;
 /// and build [`ClmmPoolParams`].
 pub fn fetch_params(
     rpc_url: &str,
+    chain_id: u64,
     pool_manager_address: &str,
     key: PoolKey,
     executor_address: &str,
@@ -39,7 +40,7 @@ pub fn fetch_params(
         let res = rpc.eth_call(&to, &data).map_err(|e| e.to_string());
         async move { res }
     };
-    let def = definition::fetch_definition(&call, MONAD_CHAIN_ID, pool_manager_address, &key)
+    let def = definition::fetch_definition(&call, chain_id, pool_manager_address, &key)
         .now_or_never()
         .ok_or_else(|| ExecutionError::new("UNIV4 pool definition did not resolve"))?
         .map_err(ExecutionError::new)?;
@@ -52,6 +53,7 @@ pub fn fetch_params(
     }
     let params = ClmmPoolParams {
         instrument,
+        chain_id,
         target: ClmmTarget::V4 { pool_manager, key },
         executor,
         base_decimals: def.base_decimals,
@@ -65,8 +67,8 @@ pub fn fetch_params(
     Ok(params)
 }
 
-pub fn default_pool_manager() -> &'static str {
-    MONAD_POOL_MANAGER
+pub fn default_pool_manager(chain_id: u64) -> Result<&'static str, String> {
+    crate::univ4::pool_manager(chain_id)
 }
 
 pub fn connect_univ4(

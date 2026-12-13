@@ -43,6 +43,7 @@ pub(super) const QTY_EPSILON: f64 = 1e-12;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClmmPoolParams {
     pub instrument: InstrumentId,
+    pub chain_id: u64,
     pub target: ClmmTarget,
     pub executor: [u8; 20],
     /// `currency0`'s decimals (pool key order).
@@ -58,6 +59,9 @@ pub struct ClmmPoolParams {
 
 impl ClmmPoolParams {
     pub fn validate(&self) -> Result<(), ExecutionError> {
+        if self.chain_id == 0 {
+            return Err(ExecutionError::new("CLMM chain_id must be positive"));
+        }
         if self.tick_spacing <= 0 {
             return Err(ExecutionError::new("CLMM tick_spacing must be positive"));
         }

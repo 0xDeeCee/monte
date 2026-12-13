@@ -49,7 +49,7 @@ pub(crate) async fn run_pools<P: ClmmProtocol>() -> Result<()> {
     for (instrument, native) in &names {
         eprintln!("{}: recording {instrument} (pool {native})", P::VENUE);
     }
-    let venue = PoolVenue::<P>::new(pools, json, rpc.clone());
+    let venue = PoolVenue::<P>::new(chain_id, pools, json, rpc.clone());
     let publisher = format!("{}-market-data-writer", P::ROOT_DIR);
     run(venue, rpc, &run_config, &publisher).await
 }

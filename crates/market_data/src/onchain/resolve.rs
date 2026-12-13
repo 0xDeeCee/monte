@@ -121,36 +121,33 @@ pub(crate) fn listed_chain(venue: &str, listed: &[u64]) -> Result<u64> {
     Ok(*first)
 }
 
-/// The RPC for chain `chain_id`, from the environment. `RPC_URL` and
-/// `RPC_WEBSOCKET_URL` are Monad's: every Monad recorder reads them. Another
-/// chain gets variables of its own, such as `ETHEREUM_RPC_URL`, when it is
-/// supported. The RPC must then serve the chain it was named for, which
-/// [`ensure_rpc_chain`] checks.
+/// The RPC for chain `chain_id`, from the environment (falling back to any
+/// chain default endpoint): Monad (`143`) uses `RPC_URL`/`RPC_WEBSOCKET_URL`,
+/// Ethereum (`1`) `ETHEREUM_RPC_URL`, Arbitrum One (`42161`) `ARBITRUM_RPC_URL`,
+/// Base (`8453`) `BASE_RPC_URL`, HyperEVM (`999`) `HYPEREVM_RPC_URL`, and
+/// Elysium (`99901`) `ELYSIUM_RPC_URL` (with `*_RPC_WEBSOCKET_URL` for WS).
+/// The RPC must then serve the chain it was named for, which [`ensure_rpc_chain`] checks.
 pub(crate) fn chain_rpc(chain_id: u64, timeout_secs: u64) -> Result<EvmRpcClient> {
-    let (http, ws, default_http, default_ws) = match chain_id {
-        monte_venues::clmm::MONAD_CHAIN_ID => (
-            "RPC_URL",
-            "RPC_WEBSOCKET_URL",
-            "https://rpc.monad.xyz",
-            "wss://rpc.monad.xyz",
-        ),
-        other => anyhow::bail!(
-            "no RPC is configured for chain {other}: only Monad ({}), read from RPC_URL, is \
-             supported",
-            monte_venues::clmm::MONAD_CHAIN_ID
-        ),
-    };
-    let read = |name: &str, default: &str| {
+    let chain = monte_venues::clmm::chain_spec(chain_id).ok_or_else(|| {
+        anyhow::anyhow!("no RPC is configured for chain {chain_id}")
+    })?;
+    let read_opt = |name: &str, default: Option<&str>| {
         std::env::var(name)
             .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| default.to_owned())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .or_else(|| default.map(str::to_owned))
     };
-    EvmRpcClient::new(
-        read(http, default_http),
-        Some(read(ws, default_ws)),
-        timeout_secs,
-    )
+    let http = read_opt(chain.http_rpc_env, chain.default_http_rpc).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} is not set for {} (chain {})",
+            chain.http_rpc_env,
+            chain.name,
+            chain.chain_id
+        )
+    })?;
+    let ws = read_opt(chain.ws_rpc_env, chain.default_ws_rpc);
+    EvmRpcClient::new(http, ws, timeout_secs)
 }
 
 /// Refuse an RPC that serves another chain than `chain_id`, so a recorder
@@ -194,14 +191,35 @@ mod tests {
         assert!(listed_chain("UNIV4", &[]).is_err());
     }
 
-    /// Monad's RPC is `RPC_URL`; a chain with no variables is refused.
+    /// Each supported chain picks its own RPC env vars and falls back to its
+    /// configured default HTTP RPC; unknown chain IDs are refused.
     #[test]
     fn a_chain_reads_its_own_rpc() {
-        assert!(chain_rpc(143, 1).is_ok());
-        let Err(error) = chain_rpc(1, 1) else {
-            panic!("chain 1 has no RPC configured");
+        for chain_id in [1, 143, 999, 8453, 42161, 99901] {
+            assert!(chain_rpc(chain_id, 1).is_ok(), "chain {chain_id}");
+        }
+        with_env(
+            &[
+                ("ETHEREUM_RPC_URL", Some("https://eth.example.com/key")),
+                ("ARBITRUM_RPC_URL", Some("https://arb.example.com/key")),
+                ("BASE_RPC_URL", Some("https://base.example.com/key")),
+                ("ELYSIUM_RPC_URL", Some("https://elysium.example.com/key")),
+                (
+                    "ELYSIUM_RPC_WEBSOCKET_URL",
+                    Some("wss://elysium.example.com/key"),
+                ),
+                ("HYPEREVM_RPC_URL", Some("https://hyperevm.example.com/key")),
+            ],
+            || {
+                for chain_id in [1, 143, 999, 8453, 42161, 99901] {
+                    assert!(chain_rpc(chain_id, 1).is_ok(), "env chain {chain_id}");
+                }
+            },
+        );
+        let Err(error) = chain_rpc(999_999, 1) else {
+            panic!("unknown chain has no RPC configured");
         };
-        assert!(error.to_string().contains("only Monad"), "{error}");
+        assert!(error.to_string().contains("no RPC is configured"), "{error}");
     }
 
     /// The fake chain serves Monad mainnet.

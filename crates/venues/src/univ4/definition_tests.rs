@@ -258,6 +258,7 @@ fn order_entry_resolves_inverted_and_straight_pools() {
     ]);
     let params = crate::univ4::oe::fetch_params(
         &url,
+        MONAD_CHAIN_ID,
         MONAD_POOL_MANAGER,
         usdc_weth_key(),
         executor,
@@ -280,6 +281,7 @@ fn order_entry_resolves_inverted_and_straight_pools() {
     ]);
     let error = crate::univ4::oe::fetch_params(
         &url,
+        MONAD_CHAIN_ID,
         MONAD_POOL_MANAGER,
         usdc_weth_key(),
         executor,
@@ -298,6 +300,7 @@ fn order_entry_resolves_inverted_and_straight_pools() {
         crate::mock_rpc::mock_rpc(vec![reply(SLOT0), reply(USDC_SYMBOL), reply(SIX)]);
     let params = crate::univ4::oe::fetch_params(
         &url,
+        MONAD_CHAIN_ID,
         MONAD_POOL_MANAGER,
         mon_usdc_key(),
         executor,
@@ -401,16 +404,16 @@ fn a_pool_of_two_quote_currencies_is_named_in_key_order() {
     assert!(!definition.inverted);
 }
 
-/// The chain ID is the namespace, and only Monad's tokens are known.
+/// Unsupported chains whose native token and deployments are unknown are refused.
 #[test]
 fn a_pool_on_another_chain_is_refused() {
     let error = resolve(
-        1,
+        999_999,
         MONAD_POOL_MANAGER,
         &mon_usdc_key(),
         &Token::native(),
         &token(USDC, "USDC", 6),
     )
     .unwrap_err();
-    assert!(error.contains("chain 1 is not supported"), "{error}");
+    assert!(error.contains("chain 999999 is not supported"), "{error}");
 }

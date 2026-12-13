@@ -228,6 +228,7 @@ pub(crate) fn balance_reader(
         },
         VenueConfig::Univ3(v) => {
             BalanceSource::Clmm(monte_venues::clmm::balances::ClmmBalanceSource::Univ3 {
+                chain_id: v.resolved_chain_id(),
                 pool: v
                     .pool_address
                     .clone()
@@ -240,6 +241,7 @@ pub(crate) fn balance_reader(
         }
         VenueConfig::Univ4(v) => {
             BalanceSource::Clmm(monte_venues::clmm::balances::ClmmBalanceSource::Univ4 {
+                chain_id: v.resolved_chain_id(),
                 currency0: v
                     .currency0
                     .clone()
@@ -412,7 +414,9 @@ pub(crate) fn balance_reader(
             }
         }
     };
-    let rpc_url = if matches!(
+    let rpc_url = if let BalanceSource::Clmm(clmm) = &source {
+        Some(fees::rpc_url_for_chain_from_env(clmm.chain_id()).map_err(|e| e.to_string())?)
+    } else if matches!(
         source,
         BalanceSource::HelloTrade { .. }
             | BalanceSource::Hyperliquid { .. }

@@ -1,11 +1,13 @@
 //! Shared concentrated-liquidity (Uniswap v3 and v4) naming, math, ABI, and
-//! on-chain order entry on Monad.
+//! multi-chain EVM on-chain order entry.
 //!
 //! Naming rule: `<VENUE>.<chain ID>.<BASE><QUOTE>_<fee>`. Quote priority has
-//! two tiers: USD stables (`USDC`, `AUSD`, `USDT`, `USDT0`) above `MON`
-//! (native and WMON), above everything else. When `currency0` has strictly
-//! higher quote priority than `currency1`, `currency1` is named first as the
-//! base and both the book and order entry invert the pool's price.
+//! two tiers: USD stables (`USDC`, `AUSD`, `USDT`, `USDT0`, `USDE`, `USDH`)
+//! above the chain's native asset (`MON` on Monad, `ETH` on
+//! Ethereum/Arbitrum/Base, `HYPE` on HyperEVM/Elysium — native and wrapped),
+//! above everything else. When `currency0` has strictly higher quote priority
+//! than `currency1`, `currency1` is named first as the base and both the book
+//! and order entry invert the pool's price.
 
 pub mod abi;
 pub mod balances;
@@ -19,42 +21,182 @@ mod tests;
 
 use crate::evm::market_definition::{NATIVE_SYMBOL, Token, symbol_part};
 
+/// Ethereum mainnet's chain ID.
+pub const ETHEREUM_CHAIN_ID: u64 = 1;
+
 /// Monad mainnet's chain ID.
 pub const MONAD_CHAIN_ID: u64 = 143;
+
+/// HyperEVM mainnet's chain ID.
+pub const HYPEREVM_CHAIN_ID: u64 = 999;
+
+/// Base mainnet's chain ID.
+pub const BASE_CHAIN_ID: u64 = 8453;
+
+/// Arbitrum One's chain ID.
+pub const ARBITRUM_CHAIN_ID: u64 = 42161;
+
+/// Elysium chain ID.
+pub const ELYSIUM_CHAIN_ID: u64 = 99901;
+
+/// Ethereum mainnet's wrapped native token (`WETH`).
+pub const ETHEREUM_WRAPPED_NATIVE: &str = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
 
 /// The chain's wrapped native token, WMON, named for the native token, as
 /// Crystal names it: a WMON pool and a native MON pool trade the same thing.
 pub const MONAD_WRAPPED_NATIVE: &str = "0x3bd359c1119da7da1d913d1c4d2b7c461115433a";
 
-/// Refuse a chain whose tokens this rule cannot name. Naming knows Monad's
-/// native token (`MON`, the zero address and WMON) and nothing else's, so a
-/// pool on another chain would name its native token wrongly.
+/// HyperEVM's wrapped native token (`WHYPE`).
+pub const HYPEREVM_WRAPPED_NATIVE: &str = "0x5555555555555555555555555555555555555555";
+
+/// Base mainnet's wrapped native token (`WETH`).
+pub const BASE_WRAPPED_NATIVE: &str = "0x4200000000000000000000000000000000000006";
+
+/// Arbitrum One's wrapped native token (`WETH`).
+pub const ARBITRUM_WRAPPED_NATIVE: &str = "0x82af49447d8a07e3bd95bd0d56f35241523fbab1";
+
+/// Elysium's wrapped native token (`WHYPE`).
+pub const ELYSIUM_WRAPPED_NATIVE: &str = "0xba876237b0f021a6c6d852d6c26e107997cc5e81";
+
+/// Static chain metadata for EVM CLMM naming, contract lookup, and RPC selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainSpec {
+    pub chain_id: u64,
+    pub name: &'static str,
+    pub native_symbol: &'static str,
+    pub native_decimals: u32,
+    pub wrapped_native: &'static str,
+    pub univ3_factory: Option<&'static str>,
+    pub univ4_pool_manager: Option<&'static str>,
+    pub http_rpc_env: &'static str,
+    pub ws_rpc_env: &'static str,
+    pub default_http_rpc: Option<&'static str>,
+    pub default_ws_rpc: Option<&'static str>,
+}
+
+/// Known EVM chains with CLMM naming and deployment metadata.
+pub const KNOWN_CHAINS: &[ChainSpec] = &[
+    ChainSpec {
+        chain_id: ETHEREUM_CHAIN_ID,
+        name: "Ethereum",
+        native_symbol: "ETH",
+        native_decimals: 18,
+        wrapped_native: ETHEREUM_WRAPPED_NATIVE,
+        univ3_factory: Some("0x1f98431c8ad98523631ae4a59f267346ea31f984"),
+        univ4_pool_manager: Some("0x000000000004444c5dc75cb358380d2e3de08a90"),
+        http_rpc_env: "ETHEREUM_RPC_URL",
+        ws_rpc_env: "ETHEREUM_RPC_WEBSOCKET_URL",
+        default_http_rpc: Some("https://ethereum-rpc.publicnode.com"),
+        default_ws_rpc: None,
+    },
+    ChainSpec {
+        chain_id: MONAD_CHAIN_ID,
+        name: "Monad",
+        native_symbol: NATIVE_SYMBOL,
+        native_decimals: crate::evm::market_definition::NATIVE_DECIMALS,
+        wrapped_native: MONAD_WRAPPED_NATIVE,
+        univ3_factory: Some("0x204faca1764b154221e35c0d20abb3c525710498"),
+        univ4_pool_manager: Some("0x188d586ddcf52439676ca21a244753fa19f9ea8e"),
+        http_rpc_env: "RPC_URL",
+        ws_rpc_env: "RPC_WEBSOCKET_URL",
+        default_http_rpc: Some("https://rpc.monad.xyz"),
+        default_ws_rpc: Some("wss://rpc.monad.xyz"),
+    },
+    ChainSpec {
+        chain_id: HYPEREVM_CHAIN_ID,
+        name: "HyperEVM",
+        native_symbol: "HYPE",
+        native_decimals: 18,
+        wrapped_native: HYPEREVM_WRAPPED_NATIVE,
+        univ3_factory: Some("0xf0db7b58379503491d857db50ac9ece64c653918"),
+        univ4_pool_manager: Some("0x12d4fd9c5dedd00ab8a0bce2cf0167bbf94b6b1f"),
+        http_rpc_env: "HYPEREVM_RPC_URL",
+        ws_rpc_env: "HYPEREVM_RPC_WEBSOCKET_URL",
+        default_http_rpc: Some("https://rpc.hyperliquid.xyz/evm"),
+        default_ws_rpc: None,
+    },
+    ChainSpec {
+        chain_id: BASE_CHAIN_ID,
+        name: "Base",
+        native_symbol: "ETH",
+        native_decimals: 18,
+        wrapped_native: BASE_WRAPPED_NATIVE,
+        univ3_factory: Some("0x33128a8fc17869897dce68ed026d694621f6fdfd"),
+        univ4_pool_manager: Some("0x498581ff718922c3f8e6a244956af099b2652b2b"),
+        http_rpc_env: "BASE_RPC_URL",
+        ws_rpc_env: "BASE_RPC_WEBSOCKET_URL",
+        default_http_rpc: Some("https://mainnet.base.org"),
+        default_ws_rpc: None,
+    },
+    ChainSpec {
+        chain_id: ARBITRUM_CHAIN_ID,
+        name: "Arbitrum One",
+        native_symbol: "ETH",
+        native_decimals: 18,
+        wrapped_native: ARBITRUM_WRAPPED_NATIVE,
+        univ3_factory: Some("0x1f98431c8ad98523631ae4a59f267346ea31f984"),
+        univ4_pool_manager: Some("0x360e68faccca8ca495c1b759fd9eee466db9fb32"),
+        http_rpc_env: "ARBITRUM_RPC_URL",
+        ws_rpc_env: "ARBITRUM_RPC_WEBSOCKET_URL",
+        default_http_rpc: Some("https://arb1.arbitrum.io/rpc"),
+        default_ws_rpc: None,
+    },
+    ChainSpec {
+        chain_id: ELYSIUM_CHAIN_ID,
+        name: "Elysium",
+        native_symbol: "HYPE",
+        native_decimals: 18,
+        wrapped_native: ELYSIUM_WRAPPED_NATIVE,
+        univ3_factory: Some("0x1707327f626496a7b5b3872e7e4d2879df7d7a9f"),
+        univ4_pool_manager: Some("0xe2e105d3f7209a9da11f83ccf3e7398a753823f1"),
+        http_rpc_env: "ELYSIUM_RPC_URL",
+        ws_rpc_env: "ELYSIUM_RPC_WEBSOCKET_URL",
+        default_http_rpc: Some("https://rpc.elysium.kinetiq.xyz"),
+        default_ws_rpc: None,
+    },
+];
+
+/// Look up static metadata for `chain_id`.
+pub fn chain_spec(chain_id: u64) -> Option<&'static ChainSpec> {
+    KNOWN_CHAINS.iter().find(|spec| spec.chain_id == chain_id)
+}
+
+/// Look up static metadata for `chain_id`, refusing unknown chains.
+pub fn require_chain(venue: &str, chain_id: u64) -> Result<&'static ChainSpec, String> {
+    chain_spec(chain_id).ok_or_else(|| {
+        let supported: Vec<String> = KNOWN_CHAINS
+            .iter()
+            .map(|c| format!("{} ({})", c.name, c.chain_id))
+            .collect();
+        format!(
+            "{venue} on chain {chain_id} is not supported: supported chains are {}",
+            supported.join(", ")
+        )
+    })
+}
+
+/// Refuse a chain whose tokens and native gas asset this rule cannot name.
 pub fn ensure_known_chain(venue: &str, chain_id: u64) -> Result<(), String> {
-    if chain_id == MONAD_CHAIN_ID {
-        return Ok(());
-    }
-    Err(format!(
-        "{venue} on chain {chain_id} is not supported: only Monad ({MONAD_CHAIN_ID}) has its \
-         native token and deployments known"
-    ))
+    require_chain(venue, chain_id).map(|_| ())
 }
 
 /// Highest-priority quote currencies (USD stables).
-const STABLE_QUOTE_CURRENCIES: &[&str] = &["USDC", "AUSD", "USDT", "USDT0"];
+const STABLE_QUOTE_CURRENCIES: &[&str] = &["USDC", "AUSD", "USDT", "USDT0", "USDE", "USDH"];
 
 /// Quote currency priority tier:
-/// - Tier 2: USD stablecoins (`USDC`, `AUSD`, `USDT`, `USDT0`)
-/// - Tier 1: chain native (`MON`, including `WMON`)
+/// - Tier 2: USD stablecoins (`USDC`, `AUSD`, `USDT`, `USDT0`, `USDE`, `USDH`)
+/// - Tier 1: chain native (`MON` on Monad, `ETH` on Ethereum/Arbitrum/Base,
+///   `HYPE` on HyperEVM/Elysium, including each chain's wrapped native token)
 /// - Tier 0: everything else
 ///
 /// A pool is inverted when `currency0` has strictly higher quote priority than
 /// `currency1`, so `MON/USDC` stays `MONUSDC`, `USDC/MON` inverts to `MONUSDC`,
-/// `MON/MEME` inverts to `MEMEMON`, and same-tier pairs (`USDC/USDT0`) stay in
+/// `ETH/MEME` inverts to `MEMEETH`, and same-tier pairs (`USDC/USDT0`) stay in
 /// pool key order.
-fn quote_priority(part: &str) -> u8 {
+fn quote_priority(native_symbol: &str, part: &str) -> u8 {
     if STABLE_QUOTE_CURRENCIES.contains(&part) {
         2
-    } else if part == NATIVE_SYMBOL {
+    } else if part == native_symbol {
         1
     } else {
         0
@@ -64,7 +206,7 @@ fn quote_priority(part: &str) -> u8 {
 /// What a pool's two currencies are called.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairName {
-    /// The base's display name: its symbol, or `MON`.
+    /// The base's display name: its symbol, or the chain's native symbol (`MON`, `ETH`, `HYPE`).
     pub base: String,
     pub quote: String,
     /// The instrument ID: `<venue>.<chain ID>.<BASE><QUOTE>_<fee>`.
@@ -75,41 +217,48 @@ pub struct PairName {
     pub inverted: bool,
 }
 
-/// The name a token goes by.
-fn display_symbol(address: &str, symbol: &str) -> String {
-    if address.eq_ignore_ascii_case(MONAD_WRAPPED_NATIVE) {
-        NATIVE_SYMBOL.to_owned()
+fn is_zero_address(address: &str) -> bool {
+    address.eq_ignore_ascii_case("0x0000000000000000000000000000000000000000")
+}
+
+/// The name a token goes by on `chain`.
+fn display_symbol(chain: &ChainSpec, address: &str, symbol: &str) -> String {
+    if is_zero_address(address) || address.eq_ignore_ascii_case(chain.wrapped_native) {
+        chain.native_symbol.to_owned()
     } else {
         symbol.to_owned()
     }
 }
 
-/// The name a token goes by.
-fn display(token: &Token) -> String {
-    display_symbol(&token.address, &token.symbol)
+/// The name a token goes by on `chain`.
+fn display(chain: &ChainSpec, token: &Token) -> String {
+    display_symbol(chain, &token.address, &token.symbol)
 }
 
-/// Whether a pair of tokens in pool key order `(token0, token1)` is inverted
-/// by the 2-tier quote priority rule.
+/// Whether a pair of tokens in pool key order `(token0, token1)` on `chain_id`
+/// is inverted by the 2-tier quote priority rule.
 pub(crate) fn is_inverted_symbols(
     venue: &str,
+    chain_id: u64,
     addr0: &str,
     sym0: &str,
     addr1: &str,
     sym1: &str,
 ) -> Result<bool, String> {
-    let left = display_symbol(addr0, sym0);
-    let right = display_symbol(addr1, sym1);
+    let chain = require_chain(venue, chain_id)?;
+    let left = display_symbol(chain, addr0, sym0);
+    let right = display_symbol(chain, addr1, sym1);
     let left_part = symbol_part(venue, &left)?;
     let right_part = symbol_part(venue, &right)?;
-    Ok(quote_priority(&left_part) > quote_priority(&right_part))
+    Ok(quote_priority(chain.native_symbol, &left_part)
+        > quote_priority(chain.native_symbol, &right_part))
 }
 
 /// The name of `pool` on `venue` on chain `chain_id`, trading `currency0`
-/// against `currency1` at `fee` pips.
+/// against `currency1` at `fee` pips, refusing inverted pools.
 ///
-/// Uniswap v3 still refuses an inverted pool: its recorder has not been
-/// taught to flip the book. Uniswap v4 uses [`orient_pair`].
+/// Both Uniswap v3 and Uniswap v4 use [`orient_pair`] instead; `pair_name`
+/// remains for callers requiring straight orientation.
 pub fn pair_name(
     venue: &str,
     chain_id: u64,
@@ -138,12 +287,13 @@ pub fn orient_pair(
     currency1: &Token,
     fee: u32,
 ) -> Result<PairName, String> {
-    ensure_known_chain(venue, chain_id)?;
-    let left = display(currency0);
-    let right = display(currency1);
+    let chain = require_chain(venue, chain_id)?;
+    let left = display(chain, currency0);
+    let right = display(chain, currency1);
     let left_part = symbol_part(venue, &left)?;
     let right_part = symbol_part(venue, &right)?;
-    let inverted = quote_priority(&left_part) > quote_priority(&right_part);
+    let inverted = quote_priority(chain.native_symbol, &left_part)
+        > quote_priority(chain.native_symbol, &right_part);
     let (base, quote, base_part, quote_part) = if inverted {
         (right, left, right_part, left_part)
     } else {
@@ -155,4 +305,182 @@ pub fn orient_pair(
         quote,
         inverted,
     })
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    fn tok(address: &str, symbol: &str, decimals: u32) -> Token {
+        Token {
+            address: address.to_owned(),
+            symbol: symbol.to_owned(),
+            decimals,
+        }
+    }
+
+    #[test]
+    fn registry_knows_all_supported_chains() {
+        let cases = [
+            (
+                ETHEREUM_CHAIN_ID,
+                "Ethereum",
+                "ETH",
+                ETHEREUM_WRAPPED_NATIVE,
+                "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+                "0x000000000004444c5dc75cb358380d2e3de08a90",
+                "ETHEREUM_RPC_URL",
+                "ETHEREUM_RPC_WEBSOCKET_URL",
+            ),
+            (
+                MONAD_CHAIN_ID,
+                "Monad",
+                "MON",
+                MONAD_WRAPPED_NATIVE,
+                "0x204faca1764b154221e35c0d20abb3c525710498",
+                "0x188d586ddcf52439676ca21a244753fa19f9ea8e",
+                "RPC_URL",
+                "RPC_WEBSOCKET_URL",
+            ),
+            (
+                HYPEREVM_CHAIN_ID,
+                "HyperEVM",
+                "HYPE",
+                HYPEREVM_WRAPPED_NATIVE,
+                "0xf0db7b58379503491d857db50ac9ece64c653918",
+                "0x12d4fd9c5dedd00ab8a0bce2cf0167bbf94b6b1f",
+                "HYPEREVM_RPC_URL",
+                "HYPEREVM_RPC_WEBSOCKET_URL",
+            ),
+            (
+                BASE_CHAIN_ID,
+                "Base",
+                "ETH",
+                BASE_WRAPPED_NATIVE,
+                "0x33128a8fc17869897dce68ed026d694621f6fdfd",
+                "0x498581ff718922c3f8e6a244956af099b2652b2b",
+                "BASE_RPC_URL",
+                "BASE_RPC_WEBSOCKET_URL",
+            ),
+            (
+                ARBITRUM_CHAIN_ID,
+                "Arbitrum One",
+                "ETH",
+                ARBITRUM_WRAPPED_NATIVE,
+                "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+                "0x360e68faccca8ca495c1b759fd9eee466db9fb32",
+                "ARBITRUM_RPC_URL",
+                "ARBITRUM_RPC_WEBSOCKET_URL",
+            ),
+            (
+                ELYSIUM_CHAIN_ID,
+                "Elysium",
+                "HYPE",
+                ELYSIUM_WRAPPED_NATIVE,
+                "0x1707327f626496a7b5b3872e7e4d2879df7d7a9f",
+                "0xe2e105d3f7209a9da11f83ccf3e7398a753823f1",
+                "ELYSIUM_RPC_URL",
+                "ELYSIUM_RPC_WEBSOCKET_URL",
+            ),
+        ];
+
+        for (id, name, native, wrapped, v3_factory, v4_pm, http_env, ws_env) in cases {
+            let spec = require_chain("UNIV4", id).unwrap();
+            assert_eq!(spec.name, name);
+            assert_eq!(spec.native_symbol, native);
+            assert_eq!(spec.native_decimals, 18);
+            assert_eq!(spec.wrapped_native, wrapped);
+            assert_eq!(spec.http_rpc_env, http_env);
+            assert_eq!(spec.ws_rpc_env, ws_env);
+            assert_eq!(crate::univ3::factory(id).unwrap(), v3_factory);
+            assert_eq!(crate::univ4::pool_manager(id).unwrap(), v4_pm);
+        }
+
+        assert!(ensure_known_chain("UNIV4", 999_999).is_err());
+    }
+
+    #[test]
+    fn orient_pair_names_native_and_inverted_pools_across_chains() {
+        // Monad (143): backward-compatible MON/WMON priority, bridged WETH stays WETH.
+        let mon_native = Token::native_for("MON", 18);
+        let mon_usdc = tok("0x754704bc059f8c67012fed69bc8a327a5aafb603", "USDC", 6);
+        let mon_weth = tok("0x1111111111111111111111111111111111111111", "WETH", 18);
+        assert_eq!(
+            orient_pair("UNIV4", MONAD_CHAIN_ID, &mon_native, &mon_usdc, 500)
+                .unwrap()
+                .instrument,
+            "UNIV4.143.MONUSDC_500"
+        );
+        let weth_on_monad = orient_pair("UNIV4", MONAD_CHAIN_ID, &mon_weth, &mon_usdc, 500).unwrap();
+        assert_eq!(weth_on_monad.instrument, "UNIV4.143.WETHUSDC_500");
+        assert!(!weth_on_monad.inverted);
+
+        // Ethereum (1), Arbitrum (42161), Base (8453): ETH/WETH is tier 1 quote over non-stables.
+        for (chain_id, weth_addr, usdc_addr, meme_addr) in [
+            (
+                ETHEREUM_CHAIN_ID,
+                ETHEREUM_WRAPPED_NATIVE,
+                "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+                "0x9999999999999999999999999999999999999999",
+            ),
+            (
+                ARBITRUM_CHAIN_ID,
+                ARBITRUM_WRAPPED_NATIVE,
+                "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+                "0x9999999999999999999999999999999999999999",
+            ),
+            (
+                BASE_CHAIN_ID,
+                BASE_WRAPPED_NATIVE,
+                "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                "0x532f27101965dd16442e59d40670faf5ebb142e4",
+            ),
+        ] {
+            let weth = tok(weth_addr, "WETH", 18);
+            let native_eth = Token::native_for("ETH", 18);
+            let usdc = tok(usdc_addr, "USDC", 6);
+            let meme = tok(meme_addr, "MEME", 18);
+
+            let straight = orient_pair("UNIV3", chain_id, &weth, &usdc, 500).unwrap();
+            assert_eq!(straight.instrument, format!("UNIV3.{chain_id}.ETHUSDC_500"));
+            assert!(!straight.inverted);
+
+            let inv_usdc = orient_pair("UNIV4", chain_id, &usdc, &weth, 500).unwrap();
+            assert_eq!(inv_usdc.instrument, format!("UNIV4.{chain_id}.ETHUSDC_500"));
+            assert!(inv_usdc.inverted);
+
+            let inv_meme = orient_pair("UNIV4", chain_id, &native_eth, &meme, 3000).unwrap();
+            assert_eq!(inv_meme.instrument, format!("UNIV4.{chain_id}.MEMEETH_3000"));
+            assert!(inv_meme.inverted);
+        }
+
+        // HyperEVM (999) and Elysium (99901): HYPE/WHYPE priority + USD₮0 normalization.
+        let elysium_whype = tok(ELYSIUM_WRAPPED_NATIVE, "WHYPE", 18);
+        let elysium_kntq = tok("0xe45a355d9e9cad2ad85f2d03e3ee3102a036acf0", "KNTQ", 18);
+        let elysium_usdc = tok("0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65", "USDC", 6);
+        let native_hype = Token::native_for("HYPE", 18);
+
+        let whype_kntq = orient_pair("UNIV4", ELYSIUM_CHAIN_ID, &elysium_whype, &elysium_kntq, 3000).unwrap();
+        assert_eq!(whype_kntq.instrument, "UNIV4.99901.KNTQHYPE_3000");
+        assert!(whype_kntq.inverted);
+
+        let usdc_whype = orient_pair("UNIV4", ELYSIUM_CHAIN_ID, &elysium_usdc, &elysium_whype, 500).unwrap();
+        assert_eq!(usdc_whype.instrument, "UNIV4.99901.HYPEUSDC_500");
+        assert!(usdc_whype.inverted);
+
+        let native_usdc = orient_pair("UNIV4", ELYSIUM_CHAIN_ID, &native_hype, &elysium_usdc, 3000).unwrap();
+        assert_eq!(native_usdc.instrument, "UNIV4.99901.HYPEUSDC_3000");
+        assert!(!native_usdc.inverted);
+
+        let hype_whype = tok(HYPEREVM_WRAPPED_NATIVE, "WHYPE", 18);
+        let hype_usdc = tok("0xb88339cb7199b77e23db6e890353e22632ba630f", "USDC", 6);
+        let hype_usdt0 = tok("0xb8ce59fc3717ada4c02eadf9682a9e934f625ebb", "USD₮0", 6);
+        let straight_999 = orient_pair("UNIV3", HYPEREVM_CHAIN_ID, &hype_whype, &hype_usdc, 500).unwrap();
+        assert_eq!(straight_999.instrument, "UNIV3.999.HYPEUSDC_500");
+        assert!(!straight_999.inverted);
+
+        let stables_999 = orient_pair("UNIV4", HYPEREVM_CHAIN_ID, &hype_usdc, &hype_usdt0, 100).unwrap();
+        assert_eq!(stables_999.instrument, "UNIV4.999.USDCUSDT0_100");
+        assert!(!stables_999.inverted);
+    }
 }

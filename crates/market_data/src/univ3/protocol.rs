@@ -11,10 +11,13 @@ use super::store::{
     to_stored_event, to_stored_snapshot,
 };
 use crate::clmm::pool::PoolState;
-use crate::clmm::venue::{ClmmPool, ClmmProtocol};
+use crate::clmm::venue::{
+    ClmmPool, ClmmProtocol, check_expected_instrument, deserialize_non_null_string,
+};
 use crate::clmm::{ClmmMarket, EventContext, PoolChange};
 use crate::evm_rpc::{EvmRpcClient, RpcLog};
 use crate::onchain::resolve::{ResolveAt, listed_once};
+use monte_venues::evm::hex::{address_hex, parse_contract_address};
 use monte_venues::univ3::definition::{self, MarketDefinition};
 use anyhow::{Result, anyhow};
 use apache_avro::Schema;
@@ -25,15 +28,25 @@ pub(crate) struct Univ3;
 
 /// One entry of the recorded instruments file: a chain and a pool address on
 /// it. The instrument ID comes from the naming rule in
-/// `monte_venues::univ3::definition`, never from the host.
+/// `monte_venues::univ3::definition`, never from the host. An optional
+/// `factory_address` overrides the chain's default factory, and an optional
+/// `expected_instrument` asserts the resolved instrument ID at startup and
+/// refuses to record if it disagrees.
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecordedPool {
     chain_id: u64,
     pool_address: String,
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
+    factory_address: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
+    expected_instrument: Option<String>,
 }
 
 impl ClmmPool for Univ3Market {
+    fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
     fn dir(&self) -> &str {
         &self.pool_address
     }
@@ -74,32 +87,50 @@ impl ClmmProtocol for Univ3 {
         entry.chain_id
     }
 
-    /// Each pool is checked against Uniswap's factory on the chain and
-    /// resolved from its own views.
+    /// Each pool is checked against its factory (or the chain's default Uniswap
+    /// v3 factory) and resolved from its own views.
     async fn resolve(
         rpc: &EvmRpcClient,
         at: ResolveAt,
         chain_id: u64,
         entries: Vec<RecordedPool>,
     ) -> Result<Vec<MarketDefinition>> {
-        let factory = monte_venues::univ3::factory(chain_id).map_err(|error| anyhow!(error))?;
+        let default_factory = monte_venues::univ3::factory(chain_id).ok();
         let addresses = listed_once(
             "UNIV3 pool address",
             entries
-                .into_iter()
+                .iter()
                 .map(|entry| entry.pool_address.to_ascii_lowercase())
                 .collect(),
         )?;
         let mut definitions = Vec::with_capacity(addresses.len());
-        for address in &addresses {
+        for (entry, address) in entries.iter().zip(&addresses) {
+            let factory: String = match entry.factory_address.as_deref() {
+                Some(override_addr) => {
+                    let parsed = parse_contract_address(override_addr).map_err(|error| {
+                        anyhow!("UNIV3 pool {address} factory_address: {error}")
+                    })?;
+                    address_hex(&parsed)
+                }
+                None => default_factory
+                    .ok_or_else(|| anyhow!(monte_venues::univ3::factory(chain_id).unwrap_err()))?
+                    .to_owned(),
+            };
             let address = address.as_str();
+            let factory_ref = factory.as_str();
             let what = format!("UNIV3 pool {address}");
-            definitions.push(
-                at.resolve(rpc, &what, move |views| async move {
-                    definition::fetch_definition(&views, chain_id, factory, address).await
+            let def = at
+                .resolve(rpc, &what, move |views| async move {
+                    definition::fetch_definition(&views, chain_id, factory_ref, address).await
                 })
-                .await?,
-            );
+                .await?;
+            check_expected_instrument(
+                "UNIV3",
+                address,
+                &def.instrument,
+                entry.expected_instrument.as_deref(),
+            )?;
+            definitions.push(def);
         }
         Ok(definitions)
     }

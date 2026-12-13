@@ -1,19 +1,19 @@
 # Uniswap v3 (UNIV3) Order Entry
 
-Live trading on Uniswap v3 CLMM pools on Monad (chain 143) via the owner-only `MonteClmmExecutor` contract for IOC swaps and single-sided LP range limit orders.
+Live trading on Uniswap v3 CLMM pools across supported EVM chains (Ethereum `1`, Monad `143`, HyperEVM `999`, Base `8453`, Arbitrum One `42161`, and Elysium `99901`) via the owner-only `MonteClmmExecutor` contract for IOC swaps and single-sided LP range limit orders.
 
 | | |
 | --- | --- |
-| **Products & IDs** | Monad CLMM spot pools (`UNIV3.143.MONUSDC_3000`, `pool_address`) |
+| **Products & IDs** | Multi-chain CLMM spot pools (`UNIV3.<chain ID>.<BASE><QUOTE>_<pips>`, e.g. `UNIV3.143.MONUSDC_3000`, `pool_address`) |
 | **Transport** | On-chain txs via `MonteClmmExecutor` (`univ3-oe` worker, `evm/live.rs`) |
-| **Auth & gas** | EOA private key + `RPC_URL` · EOA pays gas `MON` (inventory held in executor) |
+| **Auth & gas** | EOA private key + per-chain RPC (`RPC_URL` on Monad; `ETHEREUM_RPC_URL`, `HYPEREVM_RPC_URL`, `BASE_RPC_URL`, `ARBITRUM_RPC_URL`, `ELYSIUM_RPC_URL`) · EOA pays native gas (`MON`, `ETH`, or `HYPE`; inventory held in executor) |
 | **Order types** | IOC swaps (`v3Swap`) and post-only LP range orders (`v3PlaceLimit`, `post_only: true` required for Quoters) |
 | **Client order IDs** | Yes (pre-send `u64` `cloid`, pre-ack cancels supported) |
 | **Native modify** | Atomic `v3ReplaceLimit` (refused replace keeps parent) |
 | **Fills** | Swaps: `SwapExecuted` receipt · LP limits: auto-burn/collect receipt |
 | **Fees** | Swaps: positive `fee_quote` · LP limits: negative `fee_quote` (maker rebate) |
 | **Position & margin** | Spot (`target_base_quantity` required); trading tokens pre-funded inside `MonteClmmExecutor` |
-| **Startup** | Sweeps pool via `v3CancelAll`; pending tx stops startup |
+| **Startup** | Resolves `chain_id` + factory, sweeps pool via `v3CancelAll`; pending tx stops startup |
 | **Shutdown** | One `v3CancelAll` for the pool (`shutdown_grace_secs`: `30` s) |
 | **Dead-man switch** | None |
 | **Reconnect & recovery** | Shared `evm::live` polling (`Swap` logs trigger auto-burn); fatal error runs `sweep_after_fatal` + `v3CancelAll` |
@@ -22,7 +22,7 @@ Live trading on Uniswap v3 CLMM pools on Monad (chain 143) via the owner-only `M
 ::: warning Watch out
 - **Quotes use the pre-fee pool price grid:** every `Quoter` must set `post_only: true` (enforced atomically on-chain by checking `slot0().tick` inside `MonteClmmExecutor`).
 - **Auto-burn race on price reversal:** when any pool `Swap` crosses strictly past a resting range's far edge, the worker submits `v3CancelLimit` to lock in the fill. If price reverses back out before that tx lands, the fill partially or fully unwinds (accrued LP fees are still kept).
-- **Pre-funded executor custody:** trading inventory (`token0`, `token1`) must be deposited into `MonteClmmExecutor`, separate from the EOA's gas `MON`.
+- **Pre-funded executor custody:** trading inventory (`token0`, `token1`) must be deposited into `MonteClmmExecutor`, separate from the EOA's native gas balance (`MON`, `ETH`, or `HYPE`).
 :::
 
 Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md) · Comparison: [Order Entry](README.md#comparison).
@@ -31,8 +31,8 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 | Order kind | Contract call | Mechanics |
 | --- | --- | --- |
-| **IOC (`Aggressor`)** | `v3Swap` | `Buy` runs `exactOutput` for `quantity` of `token0`; `Sell` runs `exactInput` for `quantity` of `token0`. Both cap execution at `sqrtPriceLimitX96` (from `limit_price` net of pool fee). Zero-output swaps report `Expired` |
-| **Limit (`Quoter`, `post_only: true`)** | `v3PlaceLimit` | Single-sided LP range of width `range_tick_spacings * tick_spacing` (default `1`) snapped to `tick_spacing`: `Buy` sets `tickUpper <= price_tick` (`<= currentTick`, 100% `token1`); `Sell` sets `tickLower >= price_tick` (`> currentTick`, 100% `token0`). Crossing skips mint and emits `LimitRejected(..., REJECT_POST_ONLY_WOULD_CROSS)` on a confirmed receipt (never reverting) → `PostOnlyWouldCross` |
+| **IOC (`Aggressor`)** | `v3Swap` | `Buy` runs `exactOutput` (`amountSpecified < 0` in v3); `Sell` runs `exactInput` (`amountSpecified > 0` in v3) for `quantity` of the named base, capped at `sqrtPriceLimitX96` (from `limit_price` net of pool fee). Inverted pools (`token0` = quote, `token1` = base) flip `zeroForOne` (`Buy` = `true`, `Sell` = `false`) and use reciprocal raw price. Zero-output swaps report `Expired` |
+| **Limit (`Quoter`, `post_only: true`)** | `v3PlaceLimit` | Single-sided LP range of width `range_tick_spacings * tick_spacing` (default `1`) snapped to `tick_spacing`. Straight pools: `Buy` `tickUpper <= price_tick` (`<= currentTick`, 100% `token1` quote), `Sell` `tickLower >= price_tick` (`> currentTick`, 100% `token0` base). Inverted pools reverse tick direction (`Buy` `tickLower > currentTick` depositing `token0` quote, `Sell` `tickUpper <= currentTick` depositing `token1` base, liquidity sized in `token1`, flipped auto-burn far edge). Crossing skips mint and emits `LimitRejected(..., REJECT_POST_ONLY_WOULD_CROSS)` on a confirmed receipt (never reverting) → `PostOnlyWouldCross` |
 | **Modify** | `v3ReplaceLimit` | Atomically burns, collects, and mints at the new tick range; if the new range crosses, keeps the parent resting |
 | **Cancel** | `v3CancelLimit` | `u64` `cloid` assigned before send enables pre-ack cancels; also submitted automatically on full range crossing (auto-burn) |
 | **Cancel-all** | `v3CancelAll` | Removes all active positions on the pool in one transaction |
@@ -45,14 +45,14 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 ## Position and Margin
 
-- **Spot:** `target_base_quantity` is required; starting position = executor base balance − `target_base_quantity`.
-- **Executor custody:** `token0` and `token1` live in `MonteClmmExecutor` (read via `balanceOf(executor)` in `wallet_balances`), while EOA gas `MON` is tracked separately via `native_balance`.
+- **Spot:** `target_base_quantity` is required; starting position = executor named-base balance − `target_base_quantity` (inverted pools return `[named_base, named_quote]` so `venue_starting_positions` always tracks the named base).
+- **Executor custody:** `token0` and `token1` live in `MonteClmmExecutor` (read via `balanceOf(executor)` in `wallet_balances`), while the EOA's native gas asset (`MON`, `ETH`, or `HYPE`) is tracked separately via `native_balance`.
 
 ## Startup and Shutdown
 
 Startup, before any order:
 
-1. Validates pool against Monad's Uniswap v3 factory (`univ3::definition::fetch_definition`).
+1. Resolves `chain_id` (from `venue.chain_id` or the second segment of `instrument`, defaulting to `143`), reads the per-chain RPC env var (`RPC_URL`, `ETHEREUM_RPC_URL`, `HYPEREVM_RPC_URL`, `BASE_RPC_URL`, `ARBITRUM_RPC_URL`, or `ELYSIUM_RPC_URL`), and validates the pool against the chain's Uniswap v3 factory (or `factory_address` override) via `univ3::definition::fetch_definition`.
 2. Refuses accounts with pending transactions.
 3. Sweeps any pre-existing active positions on the pool via `v3CancelAll` (`resting_at_startup`).
 
@@ -76,10 +76,13 @@ Shutdown:
 
 ## Configuration
 
+`chain_id` is optional and inferred from `UNIV3.<chain_id>.<PAIR>_<fee>` (defaulting to `143` if omitted); `factory_address` optionally overrides the chain's default factory:
+
 ```json
 {
   "type": "Univ3",
   "instrument": "UNIV3.143.MONUSDC_3000",
+  "chain_id": 143,
   "tick_size": 0.00001,
   "pool_address": "0x...",
   "executor_address": "0x...",
@@ -93,16 +96,20 @@ Shutdown:
 | Field | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `instrument` | Yes | — | `UNIV3.<chain>.<BASE><QUOTE>_<pips>` |
+| `chain_id` | No | From `instrument` (`143`) | EVM chain ID (`1`, `143`, `999`, `8453`, `42161`, `99901`) |
+| `factory_address` | No | Chain default | Optional Uniswap v3 / compatible factory override |
 | `pool_address` | Yes | — | Uniswap v3 pool contract address |
 | `executor_address` | Yes | — | Pre-funded `MonteClmmExecutor` contract address |
 | `tick_size` | Yes | — | Strategy price step |
 | `range_tick_spacings` | No | `1` | Width of LP range orders in `tick_spacing` multiples |
-| `target_base_quantity` | Yes | — | Executor base balance held when flat |
+| `pending_timeout_secs` | No | Transport default | Timeout waiting on unconfirmed sent txs |
+| `target_base_quantity` | Yes | — | Executor named-base balance held when flat |
 | `shutdown_grace_secs` | No | `30` | Seconds to wait for shutdown cancels |
 | `max_order_quantity` | No | *(none)* | Optional per-order base size cap |
 | `max_order_quote_notional` | No | *(none)* | Optional per-order quote notional cap |
+| `private_key_env` | No | `STRATEGY_PRIVATE_KEY` | Env var holding the EOA signing key |
 
-- **Secrets:** EOA private key (gas `MON` only) + `RPC_URL`.
+- **Secrets:** EOA private key (native gas `MON`/`ETH`/`HYPE` only) + per-chain RPC env var (`RPC_URL` on Monad; `ETHEREUM_RPC_URL`, `HYPEREVM_RPC_URL`, `BASE_RPC_URL`, `ARBITRUM_RPC_URL`, `ELYSIUM_RPC_URL`).
 
 ## Implementation Notes
 

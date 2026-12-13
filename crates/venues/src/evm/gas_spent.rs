@@ -3,7 +3,8 @@
 //! transaction used (see `fees`), so each fee is `gas_limit` times the
 //! receipt's `effectiveGasPrice`, whether the transaction succeeded or reverted.
 
-use super::hex::parse_hex_u128;
+use super::hex::{parse_hex_u64, parse_hex_u128};
+use crate::clmm::MONAD_CHAIN_ID;
 use std::sync::{Arc, Mutex};
 
 const WEI_PER_MON: f64 = 1e18;
@@ -22,6 +23,26 @@ impl GasSpent {
         };
         let mut wei = self.0.lock().unwrap_or_else(|e| e.into_inner());
         *wei = wei.saturating_add(u128::from(gas_limit).saturating_mul(price));
+    }
+
+    /// Add the fee of a receipt using Monad's `gas_limit` billing on Monad
+    /// (`143`) and standard EVM `gasUsed` billing on other chains (falling back
+    /// to `gas_limit` if `gasUsed` is absent or unparseable).
+    pub(crate) fn charge_for_chain(
+        &self,
+        chain_id: u64,
+        gas_limit: u64,
+        gas_used: Option<&str>,
+        effective_gas_price: Option<&str>,
+    ) {
+        let billed = if chain_id == MONAD_CHAIN_ID {
+            gas_limit
+        } else {
+            gas_used
+                .and_then(|used| parse_hex_u64(used).ok())
+                .unwrap_or(gas_limit)
+        };
+        self.charge(billed, effective_gas_price);
     }
 
     pub fn wei(&self) -> u128 {
@@ -46,5 +67,22 @@ mod tests {
         gas.charge(315_000, None);
         assert_eq!(gas.wei(), 690_000 * 102_000_000_000);
         assert!((gas.mon() - 0.07038).abs() < 1e-12);
+    }
+
+    #[test]
+    fn charges_gas_used_on_non_monad_chains_and_gas_limit_on_monad() {
+        let monad = GasSpent::default();
+        // 450,000 limit, 150,000 used (0x249f0), 10 gwei (0x2540be400).
+        monad.charge_for_chain(MONAD_CHAIN_ID, 450_000, Some("0x249f0"), Some("0x2540be400"));
+        assert_eq!(monad.wei(), 450_000 * 10_000_000_000);
+
+        let base = GasSpent::default();
+        base.charge_for_chain(8453, 450_000, Some("0x249f0"), Some("0x2540be400"));
+        assert_eq!(base.wei(), 150_000 * 10_000_000_000);
+
+        // Falls back to gas_limit if gasUsed is missing.
+        let fallback = GasSpent::default();
+        fallback.charge_for_chain(8453, 450_000, None, Some("0x2540be400"));
+        assert_eq!(fallback.wei(), 450_000 * 10_000_000_000);
     }
 }

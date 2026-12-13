@@ -750,6 +750,74 @@ class DeploymentServicesTests(unittest.TestCase):
                 }
             )
 
+    def test_univ3_and_univ4_optional_override_validation(self) -> None:
+        univ3_pool = {"chain_id": 999, "pool_address": "0x659bd0bc4167ba25c62e05656f78043e7ed4a9da"}
+        valid_v3 = {
+            **univ3_pool,
+            "factory_address": "0x1111111111111111111111111111111111111111",
+            "expected_instrument": "UNIV3.999.HYPEUSDC_500",
+        }
+        v3_cfg = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte", "colo": "fal",
+                "recorders": [{"name": "univ3", "binary": "univ3_recorder", "instruments": [valid_v3]}],
+            }
+        )
+        self.assertEqual(v3_cfg.recorders[0].instruments, (valid_v3,))
+
+        for bad_entry in (
+            {**univ3_pool, "pool_manager_address": "0x1111111111111111111111111111111111111111"},
+            {**univ3_pool, "factory_address": ""},
+            {**univ3_pool, "factory_address": " 0x1111"},
+            {**univ3_pool, "factory_address": 123},
+            {**univ3_pool, "expected_instrument": ""},
+            {**univ3_pool, "expected_instrument": " UNIV3.999.HYPEUSDC_500"},
+            {**univ3_pool, "expected_instrument": 123},
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                r'recorder univ3: invalid instrument .*"comment", "expected_instrument", "factory_address"',
+            ):
+                DeploymentConfig.from_dict(
+                    {
+                        "repo_path": "/srv/monte", "colo": "fal",
+                        "recorders": [
+                            {"name": "univ3", "binary": "univ3_recorder", "instruments": [bad_entry]}
+                        ],
+                    }
+                )
+
+        valid_v4 = {
+            **UNIV4_MON_USDC,
+            "pool_manager_address": "0x2222222222222222222222222222222222222222",
+        }
+        v4_cfg = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte", "colo": "fal",
+                "recorders": [{"name": "univ4", "binary": "univ4_recorder", "instruments": [valid_v4]}],
+            }
+        )
+        self.assertEqual(v4_cfg.recorders[0].instruments, (valid_v4,))
+
+        for bad_entry in (
+            {**UNIV4_MON_USDC, "factory_address": "0x2222222222222222222222222222222222222222"},
+            {**UNIV4_MON_USDC, "pool_manager_address": ""},
+            {**UNIV4_MON_USDC, "pool_manager_address": " 0x2222"},
+            {**UNIV4_MON_USDC, "pool_manager_address": 123},
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                r'recorder univ4: invalid instrument .*"comment", "expected_instrument", "pool_manager_address"',
+            ):
+                DeploymentConfig.from_dict(
+                    {
+                        "repo_path": "/srv/monte", "colo": "fal",
+                        "recorders": [
+                            {"name": "univ4", "binary": "univ4_recorder", "instruments": [bad_entry]}
+                        ],
+                    }
+                )
+
     def test_config_rejects_recorded_instruments_in_extra_env(self) -> None:
         with self.assertRaisesRegex(ValueError, "set the recorded instruments with instruments"):
             DeploymentConfig.from_dict(

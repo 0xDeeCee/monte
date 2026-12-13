@@ -1,4 +1,4 @@
-//! Uniswap v3 on Monad: pool identity and storage layout.
+//! Multi-chain Uniswap v3 pool identity and storage layout.
 //!
 //! Each v3 pool is its own contract, deployed by the factory and named by its
 //! address. Its state can be read at any block from its storage:
@@ -13,12 +13,19 @@ use sha3::{Digest, Keccak256};
 
 /// Uniswap's v3 factory on Monad mainnet (chain 143), as Uniswap's own
 /// deployments list gives it.
+/// Uniswap's v3 factory on Monad.
 pub const MONAD_FACTORY: &str = "0x204faca1764b154221e35c0d20abb3c525710498";
 
-/// Uniswap's v3 factory on chain `chain_id`. Only Monad's is known.
+/// Uniswap's v3 factory on chain `chain_id`.
 pub fn factory(chain_id: u64) -> Result<&'static str, String> {
-    crate::clmm::ensure_known_chain(definition::VENUE, chain_id)?;
-    Ok(MONAD_FACTORY)
+    let chain = crate::clmm::require_chain(definition::VENUE, chain_id)?;
+    chain.univ3_factory.ok_or_else(|| {
+        format!(
+            "{} on chain {chain_id} ({}) has no default factory configured",
+            definition::VENUE,
+            chain.name
+        )
+    })
 }
 
 /// `slot0`: `sqrtPriceX96` (160 bits), `tick` (24, signed), then oracle and

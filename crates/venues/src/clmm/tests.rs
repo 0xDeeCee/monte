@@ -50,6 +50,7 @@ impl ChainTransport for FakeTransport {
 fn v3_params() -> ClmmPoolParams {
     ClmmPoolParams {
         instrument: InstrumentId::from("UNIV3.143.MONUSDC_3000"),
+        chain_id: crate::clmm::MONAD_CHAIN_ID,
         target: ClmmTarget::V3 { pool: POOL },
         executor: EXECUTOR,
         base_decimals: 18,
@@ -64,6 +65,7 @@ fn v3_params() -> ClmmPoolParams {
 fn v4_params() -> ClmmPoolParams {
     ClmmPoolParams {
         instrument: InstrumentId::from("UNIV4.143.MONUSDC_500"),
+        chain_id: crate::clmm::MONAD_CHAIN_ID,
         target: ClmmTarget::V4 {
             pool_manager: POOL_MANAGER,
             key: PoolKey {
@@ -88,6 +90,7 @@ fn inverted_v4_params() -> ClmmPoolParams {
     // Inverted cbBTC/USDC: currency0 = USDC (6 dec), currency1 = cbBTC (8 dec)
     ClmmPoolParams {
         instrument: InstrumentId::from("UNIV4.143.CBBTCUSDC_500"),
+        chain_id: crate::clmm::MONAD_CHAIN_ID,
         target: ClmmTarget::V4 {
             pool_manager: POOL_MANAGER,
             key: PoolKey {
@@ -1249,5 +1252,304 @@ fn inverted_v4_replace_and_sell_auto_burn_respect_boundaries() {
             assert!((*fee_quote - (-20.0)).abs() < 1e-6, "{fee_quote}");
         }
         other => panic!("expected child Filled, got {other:?}"),
+    }
+}
+
+#[test]
+fn inverted_v3_ioc_swaps_and_limit_auto_burn_settle_in_named_base() {
+    let params = ClmmPoolParams {
+        instrument: InstrumentId::from("UNIV3.99901.HYPEUSDC_500"),
+        chain_id: crate::clmm::ELYSIUM_CHAIN_ID,
+        target: ClmmTarget::V3 { pool: POOL },
+        executor: EXECUTOR,
+        base_decimals: 6,
+        quote_decimals: 18,
+        fee_pips: 500,
+        tick_spacing: 10,
+        range_tick_spacings: 1,
+        inverted: true,
+    };
+    let instrument = params.instrument.clone();
+    let pool_hash_hex = params.target.pool_key_hash_hex();
+    let mut venue = ClmmExecutionVenue::new(FakeTransport::default(), params).unwrap();
+
+    // 1) Inverted V3 IOC Buy 2.0 HYPE at max 25 USDC/HYPE:
+    // zero_for_one = true (pay USDC, receive HYPE); v3 exactOutput => amountSpecified < 0.
+    venue
+        .submit(submit_req(
+            &instrument,
+            "inv-v3-buy",
+            Side::Buy,
+            TimeInForce::Ioc,
+            25.0,
+            2.0,
+            false,
+        ))
+        .unwrap();
+    let (buy_tx, buy_data, _) = venue.transport().sent[0].clone();
+    let buy_args = &buy_data[4..];
+    assert_eq!(&buy_args[0..32], crate::evm::abi::address_word(&POOL));
+    assert_eq!(&buy_args[32..64], uint_word(1)); // zero_for_one = true
+    assert_eq!(
+        &buy_args[64..96],
+        int_word(-2_000_000_000_000_000_000)
+    ); // v3 exactOutput = negative
+    let expected_buy_sqrt = super::math::price_to_sqrt_price_x96_word(
+        25.0 * (1.0 - 500.0 / 1_000_000.0),
+        6,
+        18,
+        true,
+    )
+    .unwrap();
+    assert_eq!(&buy_args[96..128], expected_buy_sqrt);
+
+    // Executor paid 50.025 USDC (-50_025_000) and received 2.0 HYPE (+2e18).
+    venue.transport_mut().push_receipt(ChainReceipt {
+        transaction_hash: buy_tx,
+        timestamp: 2_000,
+        success: true,
+        logs: vec![ChainLog {
+            address: address_hex(&EXECUTOR),
+            topics: vec![
+                event_topic_hex(SWAP_EXECUTED_SIG),
+                pool_hash_hex.clone(),
+                topic_u64(1),
+            ],
+            data: words_hex(&[
+                int_word(-50_025_000),
+                int_word(2_000_000_000_000_000_000),
+                uint_word(1),
+                int_word(0),
+            ]),
+            log_index: "0x0".to_owned(),
+            removed: false,
+        }],
+    });
+    let buy_events = venue.poll();
+    assert_eq!(buy_events.len(), 2);
+    match &buy_events[1] {
+        OrderEvent::Filled {
+            side,
+            quantity,
+            price,
+            fee_quote,
+            liquidity,
+            ..
+        } => {
+            assert_eq!(*side, Side::Buy);
+            assert_eq!(*liquidity, FillLiquidity::Aggressive);
+            assert!((*quantity - 2.0).abs() < 1e-12, "{quantity}");
+            assert!((*price - 25.0125 * 0.9995).abs() < 1e-6, "{price}");
+            assert!((*fee_quote - 0.0250125).abs() < 1e-6, "{fee_quote}");
+        }
+        other => panic!("expected Filled, got {other:?}"),
+    }
+
+    // 2) Inverted V3 IOC Sell 4.0 HYPE at min 24 USDC/HYPE:
+    // zero_for_one = false (pay HYPE, receive USDC); v3 exactInput => amountSpecified > 0.
+    venue
+        .submit(submit_req(
+            &instrument,
+            "inv-v3-sell",
+            Side::Sell,
+            TimeInForce::Ioc,
+            24.0,
+            4.0,
+            false,
+        ))
+        .unwrap();
+    let (sell_tx, sell_data, _) = venue.transport().sent[1].clone();
+    let sell_args = &sell_data[4..];
+    assert_eq!(&sell_args[0..32], crate::evm::abi::address_word(&POOL));
+    assert_eq!(&sell_args[32..64], uint_word(0)); // zero_for_one = false
+    assert_eq!(
+        &sell_args[64..96],
+        int_word(4_000_000_000_000_000_000)
+    ); // v3 exactInput = positive
+    let expected_sell_sqrt = super::math::price_to_sqrt_price_x96_word(
+        24.0 / (1.0 - 500.0 / 1_000_000.0),
+        6,
+        18,
+        true,
+    )
+    .unwrap();
+    assert_eq!(&sell_args[96..128], expected_sell_sqrt);
+
+    // Executor received 99.95 USDC (+99_950_000) and paid 4.0 HYPE (-4e18).
+    venue.transport_mut().push_receipt(ChainReceipt {
+        transaction_hash: sell_tx,
+        timestamp: 3_000,
+        success: true,
+        logs: vec![ChainLog {
+            address: address_hex(&EXECUTOR),
+            topics: vec![
+                event_topic_hex(SWAP_EXECUTED_SIG),
+                pool_hash_hex.clone(),
+                topic_u64(2),
+            ],
+            data: words_hex(&[
+                int_word(99_950_000),
+                int_word(-4_000_000_000_000_000_000),
+                uint_word(1),
+                int_word(0),
+            ]),
+            log_index: "0x0".to_owned(),
+            removed: false,
+        }],
+    });
+    let sell_events = venue.poll();
+    assert_eq!(sell_events.len(), 2);
+    match &sell_events[1] {
+        OrderEvent::Filled {
+            side,
+            quantity,
+            price,
+            fee_quote,
+            ..
+        } => {
+            assert_eq!(*side, Side::Sell);
+            assert!((*quantity - 4.0).abs() < 1e-12, "{quantity}");
+            assert!((*price - 25.0).abs() < 1e-6, "{price}");
+            assert!((*fee_quote - 0.05).abs() < 1e-6, "{fee_quote}");
+        }
+        other => panic!("expected Filled, got {other:?}"),
+    }
+
+    // 3) Inverted V3 GTC Buy limit (10.0 HYPE at 25.0 USDC/HYPE):
+    // Rests ABOVE currentTick -> deposits token0 (USDC), v3PlaceLimit isBuy = 0.
+    let (exp_l, exp_u) =
+        super::math::snap_limit_range(Side::Buy, 25.0, 10, 1, 6, 18, true).unwrap();
+    let exp_liq = super::math::liquidity_for_base_quantity(10.0, exp_l, exp_u, 18, true).unwrap();
+    venue
+        .submit(submit_req(
+            &instrument,
+            "inv-v3-lim-buy",
+            Side::Buy,
+            TimeInForce::Gtc,
+            25.0,
+            10.0,
+            true,
+        ))
+        .unwrap();
+    let (place_tx, place_data, _) = venue.transport().sent[2].clone();
+    // v3PlaceLimit(pool [0], tickLower [1], tickUpper [2], liquidity [3], isBuy [4], cloid [5])
+    let place_args = &place_data[4..];
+    assert_eq!(&place_args[0..32], crate::evm::abi::address_word(&POOL));
+    assert_eq!(&place_args[32..64], int_word(i128::from(exp_l)));
+    assert_eq!(&place_args[64..96], int_word(i128::from(exp_u)));
+    assert_eq!(&place_args[96..128], uint_word(exp_liq));
+    assert_eq!(&place_args[128..160], uint_word(0)); // rests above tick -> isBuy = false
+
+    // Confirm LimitPlaced depositing 250 USDC (250_000_000) and 0 HYPE.
+    venue.transport_mut().push_receipt(ChainReceipt {
+        transaction_hash: place_tx,
+        timestamp: 4_000,
+        success: true,
+        logs: vec![ChainLog {
+            address: address_hex(&EXECUTOR),
+            topics: vec![
+                event_topic_hex(LIMIT_PLACED_SIG),
+                pool_hash_hex.clone(),
+                topic_u64(3),
+            ],
+            data: words_hex(&[
+                int_word(i128::from(exp_l)),
+                int_word(i128::from(exp_u)),
+                uint_word(exp_liq),
+                uint_word(250_000_000),
+                uint_word(0),
+            ]),
+            log_index: "0x0".to_owned(),
+            removed: false,
+        }],
+    });
+    let _ = venue.poll();
+
+    // V3 pool Swap at tick == exp_u - 1 does NOT auto-burn; tick == exp_u DOES.
+    venue.transport_mut().push_receipt(ChainReceipt {
+        transaction_hash: "0xv3-below-upper".to_owned(),
+        timestamp: 4_500,
+        success: true,
+        logs: vec![ChainLog {
+            address: address_hex(&POOL),
+            topics: vec![event_topic_hex(V3_POOL_SWAP_SIG)],
+            data: words_hex(&[
+                int_word(0),
+                int_word(0),
+                uint_word(1),
+                uint_word(1),
+                int_word(i128::from(exp_u - 1)),
+            ]),
+            log_index: "0x0".to_owned(),
+            removed: false,
+        }],
+    });
+    let _ = venue.poll();
+    assert_eq!(venue.transport().sent.len(), 3, "should not auto-burn before tick_upper");
+
+    venue.transport_mut().push_receipt(ChainReceipt {
+        transaction_hash: "0xv3-at-upper".to_owned(),
+        timestamp: 5_000,
+        success: true,
+        logs: vec![ChainLog {
+            address: address_hex(&POOL),
+            topics: vec![event_topic_hex(V3_POOL_SWAP_SIG)],
+            data: words_hex(&[
+                int_word(0),
+                int_word(0),
+                uint_word(1),
+                uint_word(1),
+                int_word(i128::from(exp_u)),
+            ]),
+            log_index: "0x0".to_owned(),
+            removed: false,
+        }],
+    });
+    let _ = venue.poll();
+    assert_eq!(venue.transport().sent.len(), 4, "expected V3 auto-burn tx");
+    let burn_tx = venue.transport().sent[3].0.clone();
+
+    // Burn returns 0 USDC, 10.0 HYPE (10e18), plus 0.25 USDC (250_000) fee0 rebate.
+    venue.transport_mut().push_receipt(ChainReceipt {
+        transaction_hash: burn_tx,
+        timestamp: 6_000,
+        success: true,
+        logs: vec![ChainLog {
+            address: address_hex(&EXECUTOR),
+            topics: vec![
+                event_topic_hex(LIMIT_CANCELED_SIG),
+                pool_hash_hex,
+                topic_u64(3),
+            ],
+            data: words_hex(&[
+                uint_word(0),
+                uint_word(10_000_000_000_000_000_000),
+                uint_word(250_000),
+                uint_word(0),
+            ]),
+            log_index: "0x0".to_owned(),
+            removed: false,
+        }],
+    });
+    let fill_events = venue.poll();
+    assert_eq!(fill_events.len(), 1);
+    match &fill_events[0] {
+        OrderEvent::Filled {
+            side,
+            quantity,
+            price,
+            fee_quote,
+            liquidity,
+            left_book,
+            ..
+        } => {
+            assert_eq!(*side, Side::Buy);
+            assert_eq!(*liquidity, FillLiquidity::Passive);
+            assert!(*left_book);
+            assert!((*quantity - 10.0).abs() < 1e-12, "{quantity}");
+            assert!((*price - 25.0).abs() < 1e-6, "{price}");
+            assert!((*fee_quote - (-0.25)).abs() < 1e-6, "{fee_quote}");
+        }
+        other => panic!("expected passive Filled, got {other:?}"),
     }
 }

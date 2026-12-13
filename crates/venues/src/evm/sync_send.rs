@@ -34,6 +34,9 @@ use std::time::{Duration, Instant};
 const SYNC_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// EIP-7966 "no receipt before the node's timeout" (5 s on Monad): may still land.
 pub(crate) const SYNC_SEND_TIMEOUT_CODE: i64 = 4;
+/// Standard JSON-RPC "Method not found", returned by RPCs that do not implement
+/// EIP-7966 `eth_sendRawTransactionSync` (such as HyperEVM).
+pub(crate) const METHOD_NOT_FOUND_CODE: i64 = -32601;
 /// How long to wait for in-flight sends to finish before refreshing the nonce.
 /// A send that got no answer makes a second call to resend, so it ends within
 /// two `SYNC_SEND_TIMEOUT`s; the slack covers thread scheduling.
@@ -99,6 +102,9 @@ pub(crate) struct SyncSender {
     venue: &'static str,
     /// Its own client: sync sends carry their own timeout.
     rpc: JsonRpc,
+    /// Set once the endpoint answers `-32601` to `eth_sendRawTransactionSync`,
+    /// so subsequent sends use `eth_sendRawTransaction` directly.
+    sync_unsupported: Arc<AtomicBool>,
     /// Set after a nonce error; the next allocation then refetches.
     nonce_stale: Arc<AtomicBool>,
     /// The local sequence, shared with send threads that release a nonce whose
@@ -129,6 +135,7 @@ impl SyncSender {
         Ok(Self {
             venue,
             rpc: JsonRpc::new(rpc_url, Some(SYNC_SEND_TIMEOUT))?,
+            sync_unsupported: Arc::new(AtomicBool::new(false)),
             nonce_stale: Arc::new(AtomicBool::new(false)),
             nonces: Arc::new(Mutex::new(nonces)),
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -142,6 +149,14 @@ impl SyncSender {
 
     pub(crate) fn rpc(&self) -> &JsonRpc {
         &self.rpc
+    }
+
+    pub(crate) fn is_sync_unsupported(&self) -> bool {
+        self.sync_unsupported.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_sync_unsupported(&self) {
+        self.sync_unsupported.store(true, Ordering::Relaxed);
     }
 
     /// Reuse the lowest unused nonce, else continue the local sequence,
@@ -292,46 +307,76 @@ impl SyncSender {
     {
         let _in_flight = InFlightGuard(self.in_flight.clone());
         let send_start_ts = now_timestamp_ns();
-        let result = self
-            .rpc
-            .nullable::<R>("eth_sendRawTransactionSync", json!([hex_data(&signed.raw)]));
-        // The call returns with the receipt, so submit-done is also receipt time.
+        let outcome = if self.sync_unsupported.load(Ordering::Relaxed) {
+            self.send_async(&signed, &label)
+        } else {
+            let result = self
+                .rpc
+                .nullable::<R>("eth_sendRawTransactionSync", json!([hex_data(&signed.raw)]));
+            match result {
+                Ok(Some(receipt)) => SendOutcome::Receipt(receipt),
+                Ok(None) => self.unconfirmed(&signed, &label, "no receipt".to_owned()),
+                Err(error) if error.code == Some(METHOD_NOT_FOUND_CODE) => {
+                    if !self.sync_unsupported.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "{} eth_sendRawTransactionSync unsupported (-32601); falling back to eth_sendRawTransaction",
+                            self.venue
+                        );
+                    }
+                    self.send_async(&signed, &label)
+                }
+                Err(error) if error.may_be_live || error.code == Some(SYNC_SEND_TIMEOUT_CODE) => {
+                    // A gateway error may mean the node never saw the transaction.
+                    // Resending the same bytes is harmless if it did ("already known").
+                    let resend = self
+                        .rpc
+                        .nullable::<String>("eth_sendRawTransaction", json!([hex_data(&signed.raw)]));
+                    // Not fatal on its own: the original send may still be live, and
+                    // the receipt poll decides. Worth seeing when an endpoint is down.
+                    if let Err(resend_error) = resend {
+                        eprintln!(
+                            "{} resend for {label} failed: {}",
+                            self.venue, resend_error.message
+                        );
+                    }
+                    self.unconfirmed(&signed, &label, error.message)
+                }
+                Err(error) => self.refused(&signed, error),
+            }
+        };
+        // The call returns with the receipt (or broadcast acknowledgement), so
+        // submit-done is recorded here.
         let timing = ActionLifecycleTimestamps {
             send_start_ts: Some(send_start_ts),
             send_done_ts: Some(now_timestamp_ns()),
             ..ActionLifecycleTimestamps::default()
         };
-        let outcome = match result {
-            Ok(Some(receipt)) => SendOutcome::Receipt(receipt),
-            Ok(None) => self.unconfirmed(&signed, &label, "no receipt".to_owned()),
-            Err(error) if error.may_be_live || error.code == Some(SYNC_SEND_TIMEOUT_CODE) => {
-                // A gateway error may mean the node never saw the transaction.
-                // Resending the same bytes is harmless if it did ("already known").
-                let resend = self
-                    .rpc
-                    .nullable::<String>("eth_sendRawTransaction", json!([hex_data(&signed.raw)]));
-                // Not fatal on its own: the original send may still be live, and
-                // the receipt poll decides. Worth seeing when an endpoint is down.
-                if let Err(resend_error) = resend {
-                    eprintln!(
-                        "{} resend for {label} failed: {}",
-                        self.venue, resend_error.message
-                    );
-                }
-                self.unconfirmed(&signed, &label, error.message)
-            }
-            Err(error) => {
-                if is_nonce_error(&error.message) {
-                    self.nonce_stale.store(true, Ordering::Relaxed);
-                } else {
-                    // The node rejected it, so this nonce never lands. Later sends
-                    // are already live above it; reuse it instead of refetching.
-                    self.release_nonce(signed.nonce);
-                }
-                SendOutcome::Refused(error)
-            }
-        };
         done(outcome, timing);
+    }
+
+    fn send_async<R>(&self, signed: &SignedTransaction, label: &str) -> SendOutcome<R> {
+        match self
+            .rpc
+            .nullable::<String>("eth_sendRawTransaction", json!([hex_data(&signed.raw)]))
+        {
+            Ok(_) => SendOutcome::Unconfirmed,
+            Err(error) if error.message.to_ascii_lowercase().contains("already known") => {
+                SendOutcome::Unconfirmed
+            }
+            Err(error) if error.may_be_live => self.unconfirmed(signed, label, error.message),
+            Err(error) => self.refused(signed, error),
+        }
+    }
+
+    fn refused<R>(&self, signed: &SignedTransaction, error: RpcCallError) -> SendOutcome<R> {
+        if is_nonce_error(&error.message) {
+            self.nonce_stale.store(true, Ordering::Relaxed);
+        } else {
+            // The node rejected it, so this nonce never lands. Later sends
+            // are already live above it; reuse it instead of refetching.
+            self.release_nonce(signed.nonce);
+        }
+        SendOutcome::Refused(error)
     }
 
     fn unconfirmed<R>(
@@ -508,5 +553,33 @@ mod tests {
         assert!(matches!(outcome, SendOutcome::Refused(_)));
         assert_eq!(sender.next_nonce(fetch(9)).unwrap(), 9, "refetched");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn method_not_found_falls_back_to_async_send_and_remembers() {
+        let (url, server) = mock_rpc(vec![
+            (
+                "eth_sendRawTransactionSync",
+                json!({"error": {"code": METHOD_NOT_FOUND_CODE, "message": "Method not found"}}),
+            ),
+            (
+                "eth_sendRawTransaction",
+                json!({"result": "0x0000000000000000000000000000000000000000000000000000000000000001"}),
+            ),
+            // Subsequent send skips eth_sendRawTransactionSync and goes straight to eth_sendRawTransaction.
+            (
+                "eth_sendRawTransaction",
+                json!({"result": "0x0000000000000000000000000000000000000000000000000000000000000002"}),
+            ),
+        ]);
+        let sender = sender(&url);
+
+        let (first, _) = outcome(&sender, 0);
+        assert!(matches!(first, SendOutcome::Unconfirmed));
+        let (second, _) = outcome(&sender, 1);
+        assert!(matches!(second, SendOutcome::Unconfirmed));
+        let params = server.join().unwrap();
+        assert_eq!(params.len(), 3);
+        assert_eq!(params[0], params[1]);
     }
 }

@@ -203,8 +203,8 @@ MARKET_DIR_LAYOUTS: dict[str, tuple[frozenset[str], int, int]] = {
     "kuru": (frozenset({"incremental", "snapshot"}), 1, 3),
     "kuru2": (frozenset({"incremental", "snapshot"}), 1, 3),
     "perpl": (frozenset({"order_events", "orderbook_snapshots"}), 1, 3),
-    "univ3": (frozenset({"incremental", "snapshot"}), 1, 3),
-    "univ4": (frozenset({"incremental", "snapshot"}), 1, 3),
+    "univ3": (frozenset({"incremental", "snapshot"}), 2, 4),
+    "univ4": (frozenset({"incremental", "snapshot"}), 2, 4),
     "coinbase": (frozenset({"events"}), 1, 3),
     "cdc": (frozenset({"events"}), 1, 3),
     "kraken": (frozenset({"events"}), 1, 3),
@@ -251,13 +251,19 @@ def classify_partition(
     if layout is None:
         return None
     streams, stream_index, depth = layout
-    if len(prefix) < depth or prefix[stream_index] not in streams:
+    if len(prefix) >= depth and prefix[stream_index] in streams:
+        stream = prefix[stream_index]
+        matched_depth = depth
+    elif exchange in ("univ3", "univ4") and len(prefix) >= 3 and prefix[1] in streams:
+        # Legacy Monad CLMM archives stored at `<venue>/<stream>/<pool>/...`.
+        stream = prefix[1]
+        matched_depth = 3
+    else:
         return None
-    stream = prefix[stream_index]
     venue = exchange.upper()
     instrument = header_instrument(segment_path) or _sidecar_instrument(segment_path)
     if instrument is None:
-        market_dir = "/".join(prefix[:depth])
+        market_dir = "/".join(prefix[:matched_depth])
         raise UnresolvedMarketError(
             f"unresolved {venue} market directory {market_dir}: no segment header "
             f"market_definition and no {LEGACY_MARKET_FILE}"
@@ -265,7 +271,7 @@ def classify_partition(
     found_venue, _, symbol = instrument.partition(".")
     if found_venue != venue or not symbol:
         raise UnresolvedMarketError(
-            f"{venue} market directory {'/'.join(prefix[:depth])} names {instrument}, "
+            f"{venue} market directory {'/'.join(prefix[:matched_depth])} names {instrument}, "
             f"not a {venue} instrument"
         )
     return _key(venue, symbol), stream

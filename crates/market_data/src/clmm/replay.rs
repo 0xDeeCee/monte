@@ -5,7 +5,10 @@
 //! book with the same [`PoolBook`] the live stream publishes from.
 use super::book::PoolBook;
 use super::pool::PoolState;
-use super::venue::{ClmmPool, ClmmProtocol, incremental_root, read_snapshots, snapshot_root};
+use super::venue::{
+    ClmmPool, ClmmProtocol, incremental_root, legacy_incremental_root, legacy_snapshot_root,
+    read_snapshots, snapshot_root,
+};
 use crate::replay::continuation::ReplayContinuation;
 use crate::replay::onchain::{OnchainReplay, Seeded, load_packets};
 use crate::replay::recorded_markets::{RecordedMarket, recorded_market};
@@ -33,6 +36,14 @@ impl<P: ClmmProtocol> OnchainReplay for PoolReplay<P> {
         incremental_root::<P>(root, &self.market)
     }
 
+    fn incremental_roots(&self, root: &Path) -> Vec<PathBuf> {
+        let mut roots = vec![incremental_root::<P>(root, &self.market)];
+        if self.market.chain_id() == monte_venues::clmm::MONAD_CHAIN_ID {
+            roots.push(legacy_incremental_root::<P>(root, &self.market));
+        }
+        roots
+    }
+
     fn read_rows<'s>(&self, segments: &'s mut Segments, path: &Path) -> Result<&'s [P::Row]> {
         segments
             .rows(path)
@@ -40,12 +51,29 @@ impl<P: ClmmProtocol> OnchainReplay for PoolReplay<P> {
     }
 
     fn newest_snapshot(&self, root: &Path, target_ns: i64) -> Result<Option<P::Snapshot>> {
-        crate::onchain::files::newest_snapshot_at_or_before(
+        let mut best = crate::onchain::files::newest_snapshot_at_or_before(
             &snapshot_root::<P>(root, &self.market),
             target_ns,
             read_snapshots::<P>,
             P::snapshot_timestamp_ns,
-        )
+        )?;
+        if self.market.chain_id() == monte_venues::clmm::MONAD_CHAIN_ID {
+            let legacy = crate::onchain::files::newest_snapshot_at_or_before(
+                &legacy_snapshot_root::<P>(root, &self.market),
+                target_ns,
+                read_snapshots::<P>,
+                P::snapshot_timestamp_ns,
+            )?;
+            if let Some(candidate) = legacy {
+                let replace = best.as_ref().is_none_or(|current| {
+                    P::snapshot_timestamp_ns(&candidate) > P::snapshot_timestamp_ns(current)
+                });
+                if replace {
+                    best = Some(candidate);
+                }
+            }
+        }
+        Ok(best)
     }
 
     fn seed(&self, snapshot: P::Snapshot) -> Result<Seeded<PoolBook, Self::Position>> {
@@ -96,25 +124,57 @@ impl<P: ClmmProtocol> OnchainReplay for PoolReplay<P> {
     }
 }
 
-/// The pool `instrument` names, from its market directory's newest segment
-/// header.
-fn market<P: ClmmProtocol>(root: &Path, instrument: &InstrumentId) -> Result<P::Market> {
-    let stream = root.join(P::ROOT_DIR).join("incremental");
-    let venue = P::VENUE;
-    let (_, recorded) =
-        recorded_market::<P::Definition, serde_json::Value>(&stream, instrument.as_str())?
-            .with_context(|| {
-                format!(
-                    "no {venue} pool recorded under {} for instrument {instrument}",
-                    stream.display()
-                )
-            })?;
-    match recorded {
-        RecordedMarket::Definition(definition) => P::market(&definition),
-        RecordedMarket::Legacy(_) => {
-            bail!("{venue} {instrument} has a sidecar, but every {venue} segment has a header")
-        }
+fn instrument_chain_segment(instrument: &InstrumentId) -> Option<&str> {
+    let mut parts = instrument.as_str().split('.');
+    let _venue = parts.next()?;
+    let chain = parts.next()?;
+    let symbol = parts.next()?;
+    if symbol.is_empty() || parts.next().is_some() || chain.parse::<u64>().is_err() {
+        return None;
     }
+    Some(chain)
+}
+
+/// The pool `instrument` names, from its market directory's newest segment
+/// header. Checks `<root_dir>/<chain_id>/incremental/` first, then (for Monad)
+/// falls back to the legacy `<root_dir>/incremental/` layout.
+fn market<P: ClmmProtocol>(root: &Path, instrument: &InstrumentId) -> Result<P::Market> {
+    let venue = P::VENUE;
+    let venue_root = root.join(P::ROOT_DIR);
+    let mut searched = Vec::new();
+    let chain = instrument_chain_segment(instrument);
+    if let Some(chain) = chain {
+        let scoped = venue_root.join(chain).join("incremental");
+        if let Some((_, recorded)) =
+            recorded_market::<P::Definition, serde_json::Value>(&scoped, instrument.as_str())?
+        {
+            return match recorded {
+                RecordedMarket::Definition(definition) => P::market(&definition),
+                RecordedMarket::Legacy(_) => {
+                    bail!("{venue} {instrument} has a sidecar, but every {venue} segment has a header")
+                }
+            };
+        }
+        searched.push(scoped.display().to_string());
+    }
+    if chain.is_none() || chain == Some("143") {
+        let legacy = venue_root.join("incremental");
+        if let Some((_, recorded)) =
+            recorded_market::<P::Definition, serde_json::Value>(&legacy, instrument.as_str())?
+        {
+            return match recorded {
+                RecordedMarket::Definition(definition) => P::market(&definition),
+                RecordedMarket::Legacy(_) => {
+                    bail!("{venue} {instrument} has a sidecar, but every {venue} segment has a header")
+                }
+            };
+        }
+        searched.push(legacy.display().to_string());
+    }
+    bail!(
+        "no {venue} pool recorded under {} for instrument {instrument}",
+        searched.join(" or ")
+    )
 }
 
 /// The packets `instrument`'s pool replays over `start_ns..end_ns`.

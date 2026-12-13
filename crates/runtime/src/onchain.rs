@@ -32,9 +32,34 @@ impl OnchainSecrets {
     /// Read the secrets, with the key from `key_env`, and claim the key's
     /// wallet for this strategy. `venue` names the venue in errors.
     pub(crate) fn claim(venue: &str, key_env: &str) -> Result<Self, RuntimeBuildError> {
+        Self::claim_with_rpc(
+            venue,
+            key_env,
+            fees::rpc_url_from_env().map_err(|error| {
+                RuntimeBuildError::Venue(format!("{venue}: {error}"))
+            })?,
+        )
+    }
+
+    /// Read the secrets for a multi-chain EVM venue on `chain_id`.
+    pub(crate) fn claim_for_chain(
+        venue: &str,
+        chain_id: u64,
+        key_env: &str,
+    ) -> Result<Self, RuntimeBuildError> {
+        let rpc_url = fees::rpc_url_for_chain_from_env(chain_id)
+            .map_err(|error| RuntimeBuildError::Venue(format!("{venue}: {error}")))?;
+        Self::claim_with_rpc(venue, key_env, rpc_url)
+    }
+
+    fn claim_with_rpc(
+        venue: &str,
+        key_env: &str,
+        rpc_url: String,
+    ) -> Result<Self, RuntimeBuildError> {
         let secret_error = |error: String| RuntimeBuildError::Venue(format!("{venue}: {error}"));
         let secrets = Self {
-            rpc_url: fees::rpc_url_from_env().map_err(|error| secret_error(error.to_string()))?,
+            rpc_url,
             private_key_hex: strategy_key::from_env_named(key_env).map_err(secret_error)?,
             fees: FeeCaps::from_env().map_err(|error| secret_error(error.to_string()))?,
         };

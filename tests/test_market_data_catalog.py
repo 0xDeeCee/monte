@@ -407,33 +407,38 @@ class MarketDataCatalogTests(unittest.TestCase):
         # Each on-chain recorder names a market by its address or ID on disk
         # and writes the definition it resolved into every segment's header.
         partitions = [
-            ("kuru2", "incremental", "0x1111111111111111111111111111111111111111", "KURU2", "FOOUSDC"),
-            ("crystal", "snapshot", "0x2222222222222222222222222222222222222222", "CRYSTAL", "FOOUSDC"),
-            ("perpl", "order_events", "120", "PERPL", "ARBAUSDP"),
+            (("kuru2", "incremental", "0x1111111111111111111111111111111111111111"), "KURU2", "FOOUSDC"),
+            (("crystal", "snapshot", "0x2222222222222222222222222222222222222222"), "CRYSTAL", "FOOUSDC"),
+            (("perpl", "order_events", "120"), "PERPL", "ARBAUSDP"),
             (
-                "univ3",
-                "snapshot",
-                "0x659bd0bc4167ba25c62e05656f78043e7ed4a9da",
+                ("univ3", "snapshot", "0x659bd0bc4167ba25c62e05656f78043e7ed4a9da"),
                 "UNIV3",
                 "143.MONUSDC_3000",
             ),
             (
-                "univ4",
-                "incremental",
-                "0x18a9fc874581f3ba12b7898f80a683c66fd5877fd74b26a85ba9a3a79c549954",
+                ("univ3", "1", "incremental", "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640"),
+                "UNIV3",
+                "1.ETHUSDC_500",
+            ),
+            (
+                ("univ4", "incremental", "0x18a9fc874581f3ba12b7898f80a683c66fd5877fd74b26a85ba9a3a79c549954"),
                 "UNIV4",
                 "143.MONUSDC_500",
+            ),
+            (
+                ("univ4", "8453", "snapshot", "0x96d4b53a38337a5733179751781178a2613306063c511b78cd02684739288c0a"),
+                "UNIV4",
+                "8453.ETHUSDC_500",
             ),
         ]
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             market_data_root = root / "market_data"
             catalog_root = root / "catalog"
-            for venue, stream, native_id, exchange, symbol in partitions:
+            for prefix, exchange, symbol in partitions:
                 definition = json.dumps({"instrument": f"{exchange}.{symbol}"}).encode()
                 self._write_avro(
-                    market_data_root / venue / stream / native_id / "2026" / "06" / "02"
-                    / "100_200.avro",
+                    market_data_root.joinpath(*prefix, "2026", "06", "02", "100_200.avro"),
                     _avro_header({"market_definition": definition}),
                 )
 
@@ -449,7 +454,7 @@ class MarketDataCatalogTests(unittest.TestCase):
                 )
 
             self.assertEqual(rc, 0)
-            for _, _, _, exchange, symbol in partitions:
+            for _, exchange, symbol in partitions:
                 self.assertTrue(
                     (catalog_root / exchange / symbol / "default" / "2026-06-02" / "manifest.json").exists(),
                     f"{exchange}.{symbol}",

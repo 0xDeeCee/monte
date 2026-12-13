@@ -90,17 +90,19 @@ fn mon_usdc() -> Univ3Market {
     Univ3Market {
         instrument: "UNIV3.143.MONUSDC_3000".to_owned(),
         symbol: "143.MONUSDC_3000".to_owned(),
+        chain_id: 143,
         pool_address: POOL.to_owned(),
         base_decimals: 18,
         quote_decimals: 6,
         fee: 3000,
         tick_spacing: 60,
+        inverted: false,
     }
 }
 
 fn venue() -> PoolVenue<Univ3> {
     let rpc = EvmRpcClient::new("http://127.0.0.1:1".to_owned(), None, 1).unwrap();
-    PoolVenue::<Univ3>::new(vec![mon_usdc()], vec!["{}".to_owned()], rpc)
+    PoolVenue::<Univ3>::new(143, vec![mon_usdc()], vec!["{}".to_owned()], rpc)
 }
 
 fn seeded() -> PoolStates {
@@ -257,7 +259,7 @@ async fn verify_skips_old_blocks_and_logs_rpc_errors_for_recent_blocks() {
     });
 
     let rpc = EvmRpcClient::new(format!("http://{addr}"), None, 1).unwrap();
-    let venue = PoolVenue::<Univ3>::new(vec![mon_usdc()], vec!["{}".to_owned()], rpc);
+    let venue = PoolVenue::<Univ3>::new(143, vec![mon_usdc()], vec!["{}".to_owned()], rpc);
     let mut state = seeded();
 
     let old = BlockRef {
@@ -286,4 +288,70 @@ async fn verify_skips_old_blocks_and_logs_rpc_errors_for_recent_blocks() {
         "recent block must attempt RPC and swallow errors non-fatally"
     );
     server.abort();
+}
+
+#[test]
+fn from_definition_propagates_inverted_flag() {
+    let usdc = "0x754704bc059f8c67012fed69bc8a327a5aafb603";
+    let whype = monte_venues::clmm::ELYSIUM_WRAPPED_NATIVE;
+    let def = definition::resolve(
+        99901,
+        "0x1111111111111111111111111111111111111111",
+        POOL,
+        &definition::ChainPool {
+            factory: "0x1111111111111111111111111111111111111111".to_owned(),
+            token0: monte_venues::evm::market_definition::Token {
+                address: usdc.to_owned(),
+                symbol: "USDC".to_owned(),
+                decimals: 6,
+            },
+            token1: monte_venues::evm::market_definition::Token {
+                address: whype.to_owned(),
+                symbol: "WHYPE".to_owned(),
+                decimals: 18,
+            },
+            fee: 500,
+            tick_spacing: 10,
+        },
+    )
+    .unwrap();
+    assert!(def.inverted);
+    let market = Univ3Market::from_definition(&def).unwrap();
+    assert!(market.inverted);
+    assert!(market.clmm().inverted);
+    assert_eq!(market.instrument, "UNIV3.99901.HYPEUSDC_500");
+    assert_eq!((market.base_decimals, market.quote_decimals), (6, 18));
+}
+
+#[test]
+fn recorded_pool_parses_overrides_and_rejects_null() {
+    let custom_factory = "0x9999999999999999999999999999999999999999";
+    let json = format!(
+        r#"{{
+            "chain_id": 999,
+            "pool_address": "{POOL}",
+            "factory_address": "{custom_factory}",
+            "expected_instrument": "UNIV3.999.HYPEUSDC_500"
+        }}"#
+    );
+    let entry: RecordedPool = serde_json::from_str(&json).unwrap();
+    assert_eq!(entry.factory_address.as_deref(), Some(custom_factory));
+    assert_eq!(
+        entry.expected_instrument.as_deref(),
+        Some("UNIV3.999.HYPEUSDC_500")
+    );
+    check_expected_instrument(
+        "UNIV3",
+        POOL,
+        "UNIV3.999.HYPEUSDC_500",
+        entry.expected_instrument.as_deref(),
+    )
+    .unwrap();
+
+    for null_field in [
+        format!(r#"{{"chain_id": 999, "pool_address": "{POOL}", "factory_address": null}}"#),
+        format!(r#"{{"chain_id": 999, "pool_address": "{POOL}", "expected_instrument": null}}"#),
+    ] {
+        assert!(serde_json::from_str::<RecordedPool>(&null_field).is_err());
+    }
 }
