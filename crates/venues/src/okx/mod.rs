@@ -25,7 +25,7 @@ mod units;
 mod order_entry_tests;
 
 pub use live::{OkxLiveConfig, OkxStartupInfo, connect_okx_live_venue, fetch_okx_account_uid};
-pub use signing::{OkxCredentials, api_key_fingerprint};
+pub use signing::{OkxCredentials, api_key_fingerprint, ws_timestamp_now};
 
 use crate::market_rest::{get_json, is_symbol};
 use serde::{Deserialize, Serialize};

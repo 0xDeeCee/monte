@@ -95,6 +95,9 @@ pub(super) fn with_okx_vars(
             ("OKX_BOOK_CHANNEL", None),
             ("BOOK_CHANNEL", None),
             ("OKX_CATEGORY", category),
+            ("OKX_API_KEY", None),
+            ("OKX_API_SECRET", None),
+            ("OKX_API_PASSPHRASE", None),
         ]
         .into_iter()
         .chain(vars.iter().copied())
@@ -365,6 +368,1020 @@ fn book_messages_older_than_lookback_are_not_dropped() {
                 event_types,
                 vec!["Snapshot".to_string(), "L2Update".to_string()],
                 "book snapshot and update must be kept even when older than the lookback, while stale trade is dropped"
+            );
+        },
+    );
+}
+
+/// Decoded book row read from an archived OKX Avro segment for assertions.
+#[derive(Debug, PartialEq)]
+struct ArchivedBookRow {
+    event_type: String,
+    source_sequence: Option<i64>,
+    bids: Vec<(f64, f64)>,
+    asks: Vec<(f64, f64)>,
+    changes: Vec<(String, f64, f64)>,
+}
+
+fn avro_levels(value: &apache_avro::types::Value) -> Vec<(f64, f64)> {
+    let apache_avro::types::Value::Array(items) = value else {
+        panic!("expected level array, got {value:?}");
+    };
+    items
+        .iter()
+        .map(|item| {
+            let apache_avro::types::Value::Record(fields) = item else {
+                panic!("expected level record, got {item:?}");
+            };
+            let f64_field = |name: &str| match fields.iter().find(|(n, _)| n == name).unwrap().1 {
+                apache_avro::types::Value::Double(v) => v,
+                ref other => panic!("expected double for {name}, got {other:?}"),
+            };
+            (f64_field("price"), f64_field("size"))
+        })
+        .collect()
+}
+
+fn avro_changes(value: &apache_avro::types::Value) -> Vec<(String, f64, f64)> {
+    let apache_avro::types::Value::Array(items) = value else {
+        panic!("expected changes array, got {value:?}");
+    };
+    items
+        .iter()
+        .map(|item| {
+            let apache_avro::types::Value::Record(fields) = item else {
+                panic!("expected change record, got {item:?}");
+            };
+            let side = match &fields.iter().find(|(n, _)| n == "side").unwrap().1 {
+                apache_avro::types::Value::Enum(_, label) => label.clone(),
+                other => panic!("expected side enum, got {other:?}"),
+            };
+            let f64_field = |name: &str| match fields.iter().find(|(n, _)| n == name).unwrap().1 {
+                apache_avro::types::Value::Double(v) => v,
+                ref other => panic!("expected double for {name}, got {other:?}"),
+            };
+            (side, f64_field("price"), f64_field("size"))
+        })
+        .collect()
+}
+
+fn read_archived_book_rows(path: &std::path::Path) -> Vec<ArchivedBookRow> {
+    let reader = apache_avro::Reader::new(fs_file(path)).unwrap();
+    reader
+        .map(|row| match row.unwrap() {
+            apache_avro::types::Value::Record(fields) => {
+                let event_type = fields
+                    .iter()
+                    .find(|(n, _)| n == "eventType")
+                    .and_then(|(_, v)| match v {
+                        apache_avro::types::Value::Enum(_, label) => Some(label.clone()),
+                        _ => None,
+                    })
+                    .unwrap();
+                let source_sequence = fields
+                    .iter()
+                    .find(|(n, _)| n == "sourceSequence")
+                    .and_then(|(_, v)| match v {
+                        apache_avro::types::Value::Union(_, inner) => match inner.as_ref() {
+                            apache_avro::types::Value::Long(n) => Some(*n),
+                            _ => None,
+                        },
+                        _ => None,
+                    });
+                let payload_fields = fields
+                    .iter()
+                    .find(|(n, _)| n == "payload")
+                    .and_then(|(_, v)| match v {
+                        apache_avro::types::Value::Union(_, inner) => match inner.as_ref() {
+                            apache_avro::types::Value::Record(pf) => Some(pf),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .unwrap();
+                let (bids, asks, changes) = match event_type.as_str() {
+                    "Snapshot" => (
+                        avro_levels(&payload_fields.iter().find(|(n, _)| n == "bids").unwrap().1),
+                        avro_levels(&payload_fields.iter().find(|(n, _)| n == "asks").unwrap().1),
+                        Vec::new(),
+                    ),
+                    "L2Update" => (
+                        Vec::new(),
+                        Vec::new(),
+                        avro_changes(
+                            &payload_fields
+                                .iter()
+                                .find(|(n, _)| n == "changes")
+                                .unwrap()
+                                .1,
+                        ),
+                    ),
+                    _ => (Vec::new(), Vec::new(), Vec::new()),
+                };
+                ArchivedBookRow {
+                    event_type,
+                    source_sequence,
+                    bids,
+                    asks,
+                    changes,
+                }
+            }
+            other => panic!("expected record, got {other:?}"),
+        })
+        .collect()
+}
+
+/// Interactive fake OKX WS server that records every client JSON frame and
+/// lets the test script replies (login acks, book/bbo frames, resubscribe acks).
+async fn interactive_okx_socket(
+    handler: impl FnOnce(
+            tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + 'static,
+) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        handler(ws).await;
+    });
+    url
+}
+
+async fn recv_client_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) -> JsonValue {
+    while let Some(frame) = ws.next().await {
+        if let Message::Text(text) = frame.unwrap() {
+            return serde_json::from_str(&text).unwrap();
+        }
+    }
+    panic!("client closed websocket before sending expected JSON frame");
+}
+
+#[test]
+fn public_books_subscribes_to_bbo_tbt_and_arbitrates_touch_over_books() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let captured_subscribe = std::sync::Arc::new(std::sync::Mutex::new(None::<JsonValue>));
+    let sub_slot = captured_subscribe.clone();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let ws_url = runtime.block_on(interactive_okx_socket(move |mut ws| {
+        Box::pin(async move {
+            let sub = recv_client_json(&mut ws).await;
+            *sub_slot.lock().unwrap() = Some(sub);
+
+            let messages = vec![
+                // Initial 100 ms `books` snapshot at seqId=100
+                json!({
+                    "arg": {"channel": "books", "instId": "BTC-USDT"},
+                    "action": "snapshot",
+                    "data": [{
+                        "bids": [["100.0", "2.0", "0", "1"], ["99.0", "5.0", "0", "1"]],
+                        "asks": [["101.0", "3.0", "0", "1"], ["102.0", "4.0", "0", "1"]],
+                        "ts": now_ms.to_string(),
+                        "seqId": 100,
+                        "prevSeqId": -1
+                    }]
+                }),
+                // 10 ms `bbo-tbt` at seqId=105: bid drops to 99.0 (4.0), ask improves to 100.5 (1.5)
+                json!({
+                    "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
+                    "data": [{
+                        "bids": [["99.0", "4.0", "0", "1"]],
+                        "asks": [["100.5", "1.5", "0", "1"]],
+                        "ts": (now_ms + 10).to_string(),
+                        "seqId": 105
+                    }]
+                }),
+                // Stale `bbo-tbt` at seqId=104 must be ignored
+                json!({
+                    "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
+                    "data": [{
+                        "bids": [["100.0", "9.0", "0", "1"]],
+                        "asks": [["101.0", "9.0", "0", "1"]],
+                        "ts": (now_ms + 15).to_string(),
+                        "seqId": 104
+                    }]
+                }),
+                // 100 ms `books` update at seqId=110 reconciles: 100.0 removed, 99.0=4.0, 100.5 gone
+                json!({
+                    "arg": {"channel": "books", "instId": "BTC-USDT"},
+                    "action": "update",
+                    "data": [{
+                        "bids": [["100.0", "0", "0", "0"], ["99.0", "4.0", "0", "1"]],
+                        "asks": [],
+                        "ts": (now_ms + 100).to_string(),
+                        "seqId": 110,
+                        "prevSeqId": 100
+                    }]
+                }),
+            ];
+            for msg in messages {
+                ws.send(Message::Text(msg.to_string().into())).await.unwrap();
+            }
+            ws.send(Message::Close(None)).await.unwrap();
+            while ws.next().await.is_some() {}
+        })
+    }));
+
+    with_okx(
+        &runtime,
+        "okx_bbo_arbitration",
+        &["BTC-USDT"],
+        &ws_url,
+        Some("spot"),
+        |root| {
+            run_until_done(&runtime, run_from_env).expect_err("closed");
+
+            // Confirm subscribe included books, bbo-tbt, and trades.
+            let sub = captured_subscribe.lock().unwrap().clone().expect("subscribe");
+            assert_eq!(sub["op"], "subscribe");
+            let channels: Vec<&str> = sub["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["channel"].as_str().unwrap())
+                .collect();
+            assert_eq!(channels, vec!["books", "bbo-tbt", "trades"]);
+
+            let files = segment_files(&root.join("market_data/okx/spot/events/BTC-USDT"));
+            assert_eq!(files.len(), 1, "{files:?}");
+            let rows = read_archived_book_rows(&files[0]);
+            assert_eq!(
+                rows,
+                vec![
+                    ArchivedBookRow {
+                        event_type: "Snapshot".to_string(),
+                        source_sequence: Some(100),
+                        bids: vec![(100.0, 2.0), (99.0, 5.0)],
+                        asks: vec![(101.0, 3.0), (102.0, 4.0)],
+                        changes: vec![],
+                    },
+                    ArchivedBookRow {
+                        event_type: "L2Update".to_string(),
+                        source_sequence: Some(105),
+                        bids: vec![],
+                        asks: vec![],
+                        changes: vec![
+                            ("Buy".to_string(), 100.0, 0.0),
+                            ("Buy".to_string(), 99.0, 4.0),
+                            ("Sell".to_string(), 100.5, 1.5),
+                        ],
+                    },
+                    ArchivedBookRow {
+                        event_type: "L2Update".to_string(),
+                        source_sequence: Some(110),
+                        bids: vec![],
+                        asks: vec![],
+                        changes: vec![("Sell".to_string(), 100.5, 0.0)],
+                    },
+                ]
+            );
+        },
+    );
+}
+
+#[test]
+fn live_and_replay_parity_for_merged_books_and_bbo_tbt_swap() {
+    use crate::test_env::{batched_socket, capturing_nats};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let snapshot = json!({
+        "arg": {"channel": "books", "instId": "BTC-USDT-SWAP"},
+        "action": "snapshot",
+        "data": [{
+            "bids": [["100.0", "20", "0", "1"], ["99.0", "50", "0", "1"]],
+            "asks": [["101.0", "30", "0", "1"]],
+            "ts": now_ms.to_string(),
+            "seqId": 100,
+            "prevSeqId": -1
+        }]
+    });
+    let bbo = json!({
+        "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT-SWAP"},
+        "data": [{
+            "bids": [["100.0", "10", "0", "1"]],
+            "asks": [["100.5", "15", "0", "1"]],
+            "ts": (now_ms + 10).to_string(),
+            "seqId": 105
+        }]
+    });
+    let books_reconcile = json!({
+        "arg": {"channel": "books", "instId": "BTC-USDT-SWAP"},
+        "action": "update",
+        "data": [{
+            "bids": [["100.0", "10", "0", "1"]],
+            "asks": [],
+            "ts": (now_ms + 100).to_string(),
+            "seqId": 110,
+            "prevSeqId": 100
+        }]
+    });
+
+    let ws_url = runtime.block_on(batched_socket(
+        1,
+        vec![vec![snapshot], vec![bbo], vec![books_reconcile]],
+    ));
+    let (nats_url, payloads) = capturing_nats();
+
+    with_okx_vars(
+        &runtime,
+        "okx_live_replay_parity",
+        &["BTC-USDT-SWAP"],
+        &ws_url,
+        Some("perp"),
+        &[("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))],
+        |root| {
+            let before_ns = now_timestamp_ns().unwrap() - 60_000_000_000;
+            run_until_done(&runtime, run_from_env).expect_err("closed");
+            let after_ns = now_timestamp_ns().unwrap() + 60_000_000_000;
+            std::thread::sleep(Duration::from_millis(300));
+
+            let instrument = monte_core::InstrumentId::from("OKX.BTCUSDTP");
+            let envelopes: Vec<_> = payloads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|payload| {
+                    crate::live_consume::parse_market_data_envelope(payload)
+                        .ok()
+                        .flatten()
+                })
+                .filter(|envelope| envelope.meta.instrument == instrument)
+                .collect();
+            let live: Vec<_> = envelopes
+                .into_iter()
+                .filter_map(|envelope| envelope.packet)
+                .collect();
+
+            let reader =
+                crate::replay::HistoricalMarketDataReader::new(Some(root.join("market_data")))
+                    .unwrap();
+            let replayed = reader
+                .load_packets(&instrument, before_ns as u64, after_ns as u64)
+                .unwrap();
+
+            assert_eq!(live.len(), 3, "snapshot + bbo-tbt + books reconcile");
+            assert_eq!(replayed.len(), live.len());
+            assert!(
+                replayed
+                    .iter()
+                    .flat_map(|packet| packet.updates())
+                    .all(|update| update.header.venue_timestamp_ns.is_some())
+            );
+            let replayed_normalized: Vec<_> = replayed
+                .into_iter()
+                .map(|packet| {
+                    let mut updates = packet.into_updates();
+                    for update in &mut updates {
+                        update.header.venue_timestamp_ns = None;
+                    }
+                    monte_engine::MarketDataPacket::new(updates)
+                })
+                .collect();
+            assert_eq!(live, replayed_normalized);
+            // Verify swap contract multiplier (0.01 BTC/contract) scaled bbo-tbt 15 -> 0.15.
+            let bbo_debug = format!("{:?}", live[1]);
+            assert!(
+                bbo_debug.contains("0.1") && bbo_debug.contains("0.15"),
+                "expected contract-scaled bbo-tbt sizes (0.1, 0.15), got {bbo_debug}"
+            );
+        },
+    );
+}
+
+#[test]
+fn books_sequence_gap_emits_unseed_marker_and_resubscribes_books() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::<JsonValue>::new()));
+    let ops_slot = ops.clone();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let ws_url = runtime.block_on(interactive_okx_socket(move |mut ws| {
+        Box::pin(async move {
+            let sub = recv_client_json(&mut ws).await;
+            ops_slot.lock().unwrap().push(sub);
+
+            // Initial snapshot at seqId=100, bbo-tbt at 102, then gap (prevSeqId=105 != 100),
+            // then a bbo-tbt during the unseeded window (must be dropped).
+            for msg in [
+                json!({
+                    "arg": {"channel": "books", "instId": "BTC-USDT"},
+                    "action": "snapshot",
+                    "data": [{
+                        "bids": [["100.0", "2.0", "0", "1"]],
+                        "asks": [["101.0", "3.0", "0", "1"]],
+                        "ts": now_ms.to_string(),
+                        "seqId": 100,
+                        "prevSeqId": -1
+                    }]
+                }),
+                json!({
+                    "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
+                    "data": [{
+                        "bids": [["100.0", "2.5", "0", "1"]],
+                        "asks": [["101.0", "3.0", "0", "1"]],
+                        "ts": (now_ms + 10).to_string(),
+                        "seqId": 102
+                    }]
+                }),
+                json!({
+                    "arg": {"channel": "books", "instId": "BTC-USDT"},
+                    "action": "update",
+                    "data": [{
+                        "bids": [["100.0", "4.0", "0", "1"]],
+                        "asks": [],
+                        "ts": (now_ms + 100).to_string(),
+                        "seqId": 120,
+                        "prevSeqId": 105
+                    }]
+                }),
+                json!({
+                    "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
+                    "data": [{
+                        "bids": [["100.0", "9.0", "0", "1"]],
+                        "asks": [["101.0", "9.0", "0", "1"]],
+                        "ts": (now_ms + 110).to_string(),
+                        "seqId": 121
+                    }]
+                }),
+            ] {
+                ws.send(Message::Text(msg.to_string().into())).await.unwrap();
+            }
+
+            // Expect unsubscribe + subscribe for `books`
+            let unsub = recv_client_json(&mut ws).await;
+            let resub = recv_client_json(&mut ws).await;
+            ops_slot.lock().unwrap().push(unsub);
+            ops_slot.lock().unwrap().push(resub);
+
+            // Send fresh snapshot at seqId=125 and a post-recovery bbo-tbt at 126
+            for msg in [
+                json!({
+                    "arg": {"channel": "books", "instId": "BTC-USDT"},
+                    "action": "snapshot",
+                    "data": [{
+                        "bids": [["100.5", "1.0", "0", "1"]],
+                        "asks": [["101.5", "2.0", "0", "1"]],
+                        "ts": (now_ms + 200).to_string(),
+                        "seqId": 125,
+                        "prevSeqId": -1
+                    }]
+                }),
+                json!({
+                    "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
+                    "data": [{
+                        "bids": [["100.5", "1.5", "0", "1"]],
+                        "asks": [["101.5", "2.0", "0", "1"]],
+                        "ts": (now_ms + 210).to_string(),
+                        "seqId": 126
+                    }]
+                }),
+            ] {
+                ws.send(Message::Text(msg.to_string().into())).await.unwrap();
+            }
+            ws.send(Message::Close(None)).await.unwrap();
+            while ws.next().await.is_some() {}
+        })
+    }));
+
+    with_okx(
+        &runtime,
+        "okx_books_gap_resub",
+        &["BTC-USDT"],
+        &ws_url,
+        Some("spot"),
+        |root| {
+            run_until_done(&runtime, run_from_env).expect_err("closed");
+
+            let ops = ops.lock().unwrap();
+            assert_eq!(ops.len(), 3, "{ops:?}");
+            assert_eq!(ops[1]["op"], "unsubscribe");
+            assert_eq!(
+                ops[1]["args"],
+                json!([{"channel": "books", "instId": "BTC-USDT"}])
+            );
+            assert_eq!(ops[2]["op"], "subscribe");
+            assert_eq!(
+                ops[2]["args"],
+                json!([{"channel": "books", "instId": "BTC-USDT"}])
+            );
+
+            let files = segment_files(&root.join("market_data/okx/spot/events/BTC-USDT"));
+            let rows = read_archived_book_rows(&files[0]);
+            assert_eq!(
+                rows,
+                vec![
+                    ArchivedBookRow {
+                        event_type: "Snapshot".to_string(),
+                        source_sequence: Some(100),
+                        bids: vec![(100.0, 2.0)],
+                        asks: vec![(101.0, 3.0)],
+                        changes: vec![],
+                    },
+                    ArchivedBookRow {
+                        event_type: "L2Update".to_string(),
+                        source_sequence: Some(102),
+                        bids: vec![],
+                        asks: vec![],
+                        changes: vec![("Buy".to_string(), 100.0, 2.5)],
+                    },
+                    ArchivedBookRow {
+                        event_type: "Snapshot".to_string(),
+                        source_sequence: None, // synthetic empty unseed marker
+                        bids: vec![],
+                        asks: vec![],
+                        changes: vec![],
+                    },
+                    ArchivedBookRow {
+                        event_type: "Snapshot".to_string(),
+                        source_sequence: Some(125),
+                        bids: vec![(100.5, 1.0)],
+                        asks: vec![(101.5, 2.0)],
+                        changes: vec![],
+                    },
+                    ArchivedBookRow {
+                        event_type: "L2Update".to_string(),
+                        source_sequence: Some(126),
+                        bids: vec![],
+                        asks: vec![],
+                        changes: vec![("Buy".to_string(), 100.5, 1.5)],
+                    },
+                ]
+            );
+        },
+    );
+}
+
+#[test]
+fn three_consecutive_sequence_gaps_exit_the_recorder() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let ws_url = runtime.block_on(interactive_okx_socket(move |mut ws| {
+        Box::pin(async move {
+            let _sub = recv_client_json(&mut ws).await;
+            for i in 0..3_i64 {
+                let base = 100 * (i + 1);
+                ws.send(Message::Text(
+                    json!({
+                        "arg": {"channel": "books", "instId": "BTC-USDT"},
+                        "action": "snapshot",
+                        "data": [{
+                            "bids": [["100.0", "2.0", "0", "1"]],
+                            "asks": [["101.0", "3.0", "0", "1"]],
+                            "ts": (now_ms + i * 100).to_string(),
+                            "seqId": base,
+                            "prevSeqId": -1
+                        }]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "arg": {"channel": "books", "instId": "BTC-USDT"},
+                        "action": "update",
+                        "data": [{
+                            "bids": [["100.0", "3.0", "0", "1"]],
+                            "asks": [],
+                            "ts": (now_ms + i * 100 + 50).to_string(),
+                            "seqId": base + 10,
+                            "prevSeqId": base + 5
+                        }]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                if i < 2 {
+                    // Stray in-flight books update while unseeded must not reset consecutive_gaps.
+                    ws.send(Message::Text(
+                        json!({
+                            "arg": {"channel": "books", "instId": "BTC-USDT"},
+                            "action": "update",
+                            "data": [{
+                                "bids": [["100.0", "4.0", "0", "1"]],
+                                "asks": [],
+                                "ts": (now_ms + i * 100 + 60).to_string(),
+                                "seqId": base + 11,
+                                "prevSeqId": base + 10
+                            }]
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    let _unsub = recv_client_json(&mut ws).await;
+                    let _resub = recv_client_json(&mut ws).await;
+                }
+            }
+            while ws.next().await.is_some() {}
+        })
+    }));
+
+    with_okx(
+        &runtime,
+        "okx_three_gaps",
+        &["BTC-USDT"],
+        &ws_url,
+        Some("spot"),
+        |_| {
+            let err = run_until_done(&runtime, run_from_env).expect_err("3 consecutive gaps");
+            assert!(
+                format!("{err:#}").contains("hit 3 consecutive sequence gaps"),
+                "{err:#}"
+            );
+        },
+    );
+}
+
+#[test]
+fn vip_channels_require_non_empty_credentials_in_config() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for channel in ["books50-l2-tbt", "books-l2-tbt"] {
+        with_okx_vars(
+            &runtime,
+            "okx_vip_missing_creds",
+            &["BTC-USDT"],
+            "ws://unused",
+            Some("spot"),
+            &[("OKX_BOOK_CHANNEL", Some(channel))],
+            |_| {
+                let err = runtime.block_on(Config::from_env()).err().expect("missing creds");
+                assert!(
+                    format!("{err:#}")
+                        .contains("requires OKX_API_KEY, OKX_API_SECRET, and OKX_API_PASSPHRASE"),
+                    "{channel}: {err:#}"
+                );
+            },
+        );
+    }
+    // Empty or whitespace-only credentials must also be refused at config load.
+    with_okx_vars(
+        &runtime,
+        "okx_vip_blank_creds",
+        &["BTC-USDT"],
+        "ws://unused",
+        Some("spot"),
+        &[
+            ("OKX_BOOK_CHANNEL", Some("books50-l2-tbt")),
+            ("OKX_API_KEY", Some("   ")),
+            ("OKX_API_SECRET", Some("secret")),
+            ("OKX_API_PASSPHRASE", Some("pass")),
+        ],
+        |_| {
+            let err = runtime.block_on(Config::from_env()).err().expect("blank key");
+            assert!(
+                format!("{err:#}").contains("missing OKX_API_KEY"),
+                "{err:#}"
+            );
+        },
+    );
+}
+
+#[test]
+fn vip_channel_logs_in_before_subscribing_and_skips_bbo_tbt() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<JsonValue>::new()));
+    let frames_slot = frames.clone();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let ws_url = runtime.block_on(interactive_okx_socket(move |mut ws| {
+        Box::pin(async move {
+            // 1. Expect login frame first.
+            let login = recv_client_json(&mut ws).await;
+            frames_slot.lock().unwrap().push(login);
+            // Send a benign notice before login ack to verify notice tolerance.
+            ws.send(Message::Text(
+                json!({"event": "notice", "code": "64008", "msg": "notice"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"event": "login", "code": "0", "msg": ""})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 2. Expect subscribe frame after login ack.
+            let sub = recv_client_json(&mut ws).await;
+            frames_slot.lock().unwrap().push(sub);
+
+            // 3. Send a books50-l2-tbt snapshot + an empty keepalive (must be suppressed) and close.
+            for msg in [
+                json!({
+                    "arg": {"channel": "books50-l2-tbt", "instId": "BTC-USDT"},
+                    "action": "snapshot",
+                    "data": [{
+                        "bids": [["100.0", "2.0", "0", "1"]],
+                        "asks": [["101.0", "3.0", "0", "1"]],
+                        "ts": now_ms.to_string(),
+                        "seqId": 42,
+                        "prevSeqId": -1
+                    }]
+                }),
+                json!({
+                    "arg": {"channel": "books50-l2-tbt", "instId": "BTC-USDT"},
+                    "action": "update",
+                    "data": [{
+                        "bids": [],
+                        "asks": [],
+                        "ts": (now_ms + 5000).to_string(),
+                        "seqId": 42,
+                        "prevSeqId": 42
+                    }]
+                }),
+            ] {
+                ws.send(Message::Text(msg.to_string().into())).await.unwrap();
+            }
+            ws.send(Message::Close(None)).await.unwrap();
+            while ws.next().await.is_some() {}
+        })
+    }));
+
+    with_okx_vars(
+        &runtime,
+        "okx_vip_login_ok",
+        &["BTC-USDT"],
+        &ws_url,
+        Some("spot"),
+        &[
+            ("OKX_BOOK_CHANNEL", Some("books50-l2-tbt")),
+            ("OKX_API_KEY", Some("test-key")),
+            ("OKX_API_SECRET", Some("test-secret")),
+            ("OKX_API_PASSPHRASE", Some("test-pass")),
+        ],
+        |root| {
+            run_until_done(&runtime, run_from_env).expect_err("closed");
+            let frames = frames.lock().unwrap();
+            assert_eq!(frames.len(), 2, "{frames:?}");
+            assert_eq!(frames[0]["op"], "login");
+            assert_eq!(frames[0]["args"][0]["apiKey"], "test-key");
+            assert_eq!(frames[0]["args"][0]["passphrase"], "test-pass");
+            assert!(!frames[0]["args"][0]["sign"].as_str().unwrap().is_empty());
+
+            assert_eq!(frames[1]["op"], "subscribe");
+            let channels: Vec<&str> = frames[1]["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["channel"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                channels,
+                vec!["books50-l2-tbt", "trades"],
+                "VIP 10 ms channel must not also subscribe to bbo-tbt"
+            );
+
+            let files = segment_files(&root.join("market_data/okx/spot/events/BTC-USDT"));
+            assert_eq!(files.len(), 1, "{files:?}");
+            let rows = read_archived_book_rows(&files[0]);
+            assert_eq!(
+                rows,
+                vec![ArchivedBookRow {
+                    event_type: "Snapshot".to_string(),
+                    source_sequence: Some(42),
+                    bids: vec![(100.0, 2.0)],
+                    asks: vec![(101.0, 3.0)],
+                    changes: vec![],
+                }],
+                "empty keepalive update must be suppressed"
+            );
+        },
+    );
+}
+
+#[test]
+fn vip_login_refusal_and_premature_close_abort_before_subscribing() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (name, reply, expected_err) in [
+        (
+            "okx_vip_login_fail",
+            Some(json!({"event": "error", "code": "60009", "msg": "Login failed"})),
+            "websocket login failed",
+        ),
+        (
+            "okx_vip_login_close",
+            None,
+            "websocket closed before login completed",
+        ),
+    ] {
+        let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<JsonValue>::new()));
+        let frames_slot = frames.clone();
+
+        let ws_url = runtime.block_on(interactive_okx_socket(move |mut ws| {
+            Box::pin(async move {
+                let login = recv_client_json(&mut ws).await;
+                frames_slot.lock().unwrap().push(login);
+                if let Some(reply) = reply {
+                    ws.send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                } else {
+                    ws.send(Message::Close(None)).await.unwrap();
+                }
+                while ws.next().await.is_some() {}
+            })
+        }));
+
+        with_okx_vars(
+            &runtime,
+            name,
+            &["BTC-USDT"],
+            &ws_url,
+            Some("spot"),
+            &[
+                ("OKX_BOOK_CHANNEL", Some("books-l2-tbt")),
+                ("OKX_API_KEY", Some("bad-key")),
+                ("OKX_API_SECRET", Some("bad-secret")),
+                ("OKX_API_PASSPHRASE", Some("bad-pass")),
+            ],
+            |_| {
+                let err = run_until_done(&runtime, run_from_env).expect_err("login aborted");
+                assert!(format!("{err:#}").contains(expected_err), "{err:#}");
+                let frames = frames.lock().unwrap();
+                assert_eq!(frames.len(), 1, "must not send subscribe after login failure");
+                assert_eq!(frames[0]["op"], "login");
+            },
+        );
+    }
+}
+
+#[test]
+fn vip_incremental_channel_sequence_gap_unseeds_and_resubscribes() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::<JsonValue>::new()));
+    let ops_slot = ops.clone();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let ws_url = runtime.block_on(interactive_okx_socket(move |mut ws| {
+        Box::pin(async move {
+            let login = recv_client_json(&mut ws).await;
+            ops_slot.lock().unwrap().push(login);
+            ws.send(Message::Text(
+                json!({"event": "login", "code": "0", "msg": ""})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let sub = recv_client_json(&mut ws).await;
+            ops_slot.lock().unwrap().push(sub);
+
+            for msg in [
+                json!({
+                    "arg": {"channel": "books50-l2-tbt", "instId": "BTC-USDT"},
+                    "action": "snapshot",
+                    "data": [{
+                        "bids": [["100.0", "2.0", "0", "1"]],
+                        "asks": [["101.0", "3.0", "0", "1"]],
+                        "ts": now_ms.to_string(),
+                        "seqId": 100,
+                        "prevSeqId": -1
+                    }]
+                }),
+                // Valid contiguous update
+                json!({
+                    "arg": {"channel": "books50-l2-tbt", "instId": "BTC-USDT"},
+                    "action": "update",
+                    "data": [{
+                        "bids": [["100.0", "3.0", "0", "1"]],
+                        "asks": [],
+                        "ts": (now_ms + 10).to_string(),
+                        "seqId": 105,
+                        "prevSeqId": 100
+                    }]
+                }),
+                // Gap: prevSeqId=109 != 105
+                json!({
+                    "arg": {"channel": "books50-l2-tbt", "instId": "BTC-USDT"},
+                    "action": "update",
+                    "data": [{
+                        "bids": [["100.0", "4.0", "0", "1"]],
+                        "asks": [],
+                        "ts": (now_ms + 20).to_string(),
+                        "seqId": 110,
+                        "prevSeqId": 109
+                    }]
+                }),
+                // Stray update while unseeded must be dropped
+                json!({
+                    "arg": {"channel": "books50-l2-tbt", "instId": "BTC-USDT"},
+                    "action": "update",
+                    "data": [{
+                        "bids": [["100.0", "5.0", "0", "1"]],
+                        "asks": [],
+                        "ts": (now_ms + 30).to_string(),
+                        "seqId": 111,
+                        "prevSeqId": 110
+                    }]
+                }),
+            ] {
+                ws.send(Message::Text(msg.to_string().into())).await.unwrap();
+            }
+
+            let unsub = recv_client_json(&mut ws).await;
+            let resub = recv_client_json(&mut ws).await;
+            ops_slot.lock().unwrap().push(unsub);
+            ops_slot.lock().unwrap().push(resub);
+
+            ws.send(Message::Text(
+                json!({
+                    "arg": {"channel": "books50-l2-tbt", "instId": "BTC-USDT"},
+                    "action": "snapshot",
+                    "data": [{
+                        "bids": [["100.5", "1.0", "0", "1"]],
+                        "asks": [["101.5", "2.0", "0", "1"]],
+                        "ts": (now_ms + 40).to_string(),
+                        "seqId": 120,
+                        "prevSeqId": -1
+                    }]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Close(None)).await.unwrap();
+            while ws.next().await.is_some() {}
+        })
+    }));
+
+    with_okx_vars(
+        &runtime,
+        "okx_vip_gap_resub",
+        &["BTC-USDT"],
+        &ws_url,
+        Some("spot"),
+        &[
+            ("OKX_BOOK_CHANNEL", Some("books50-l2-tbt")),
+            ("OKX_API_KEY", Some("test-key")),
+            ("OKX_API_SECRET", Some("test-secret")),
+            ("OKX_API_PASSPHRASE", Some("test-pass")),
+        ],
+        |root| {
+            run_until_done(&runtime, run_from_env).expect_err("closed");
+
+            let ops = ops.lock().unwrap();
+            assert_eq!(ops.len(), 4, "{ops:?}");
+            assert_eq!(ops[2]["op"], "unsubscribe");
+            assert_eq!(
+                ops[2]["args"],
+                json!([{"channel": "books50-l2-tbt", "instId": "BTC-USDT"}])
+            );
+            assert_eq!(ops[3]["op"], "subscribe");
+            assert_eq!(
+                ops[3]["args"],
+                json!([{"channel": "books50-l2-tbt", "instId": "BTC-USDT"}])
+            );
+
+            let files = segment_files(&root.join("market_data/okx/spot/events/BTC-USDT"));
+            let rows = read_archived_book_rows(&files[0]);
+            assert_eq!(
+                rows,
+                vec![
+                    ArchivedBookRow {
+                        event_type: "Snapshot".to_string(),
+                        source_sequence: Some(100),
+                        bids: vec![(100.0, 2.0)],
+                        asks: vec![(101.0, 3.0)],
+                        changes: vec![],
+                    },
+                    ArchivedBookRow {
+                        event_type: "L2Update".to_string(),
+                        source_sequence: Some(105),
+                        bids: vec![],
+                        asks: vec![],
+                        changes: vec![("Buy".to_string(), 100.0, 3.0)],
+                    },
+                    ArchivedBookRow {
+                        event_type: "Snapshot".to_string(),
+                        source_sequence: None, // synthetic empty unseed marker
+                        bids: vec![],
+                        asks: vec![],
+                        changes: vec![],
+                    },
+                    ArchivedBookRow {
+                        event_type: "Snapshot".to_string(),
+                        source_sequence: Some(120),
+                        bids: vec![(100.5, 1.0)],
+                        asks: vec![(101.5, 2.0)],
+                        changes: vec![],
+                    },
+                ]
             );
         },
     );

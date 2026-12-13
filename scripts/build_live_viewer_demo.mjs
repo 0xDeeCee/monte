@@ -462,7 +462,7 @@ async function captureMarketData() {
 
   connect(
     "OKX.ZECUSDTP",
-    "wss://ws.okx.com:8443/ws/v5/public",
+    "wss://ws.okx.com/ws/v5/public",
     (ws) => {
       ws.send(JSON.stringify({
         op: "subscribe",

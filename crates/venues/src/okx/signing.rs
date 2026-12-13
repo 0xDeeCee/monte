@@ -57,7 +57,7 @@ pub(crate) fn rest_timestamp_now() -> String {
 }
 
 /// Current Unix epoch seconds as a string, as OKX WebSocket login expects.
-pub(crate) fn ws_timestamp_now() -> String {
+pub fn ws_timestamp_now() -> String {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -89,7 +89,7 @@ impl OkxCredentials {
     }
 
     /// Build the WebSocket `login` request JSON for `timestamp` (Unix seconds).
-    pub(crate) fn ws_login_message(&self, timestamp: &str) -> Value {
+    pub fn ws_login_message(&self, timestamp: &str) -> Value {
         let prehash = format!("{timestamp}GET/users/self/verify");
         let sign = sign_prehash(&self.secret_key, &prehash);
         json!({

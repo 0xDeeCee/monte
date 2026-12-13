@@ -5,7 +5,7 @@ Live-only incremental level-book and trade feed for OKX spot and perpetual swaps
 | | |
 | --- | --- |
 | **Products & IDs** | Spot (`OKX.MONUSDT`) and perpetual swaps (`OKX.MONUSDTP`, `OKX.XAUUSDTP`) |
-| **Book** | Incremental diffs (`books`, 400 levels/side on subscribe, ~100 ms updates) with no periodic images; capped at `max_book_depth_bps` (200 bps default) |
+| **Book** | Incremental diffs (`books`, 400 levels/side on subscribe, ~100 ms updates) with 10 ms `bbo-tbt` arbitrated over the touch; optional VIP 10 ms `books50-l2-tbt` / `books-l2-tbt` via WS login; capped at `max_book_depth_bps` (200 bps default) |
 | **Trades vs. book** | **Trades lead** — the Engine applies each trade to the book on arrival |
 | **Clock** | Replay on `receivedTimestampNs`; venue event time preserved in `timestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds from `LEVEL_UPDATES_TO_SEED` level updates (no periodic images); **live-only** (no backfill) |
@@ -32,8 +32,9 @@ Live-only incremental level-book and trade feed for OKX spot and perpetual swaps
 
 ### Book
 
-- **Venue channels:** `books` and `trades` on `wss://ws.okx.com:8443/ws/v5/public`.
-- **Incremental diffs (`books`):** sends one venue snapshot of 400 levels per side on subscribe, then level changes about every 100 ms (~10 book messages/s on ETH swap and 3 on MON swap on 2026-10-24). A recorder restart resubscribes, which brings a new venue snapshot; that is the only time one arrives.
+- **Venue channels:** `books`, `bbo-tbt`, and `trades` on `wss://ws.okx.com/ws/v5/public`.
+- **Incremental diffs + 10 ms BBO arbitration (`books` + `bbo-tbt`):** `books` sends one venue snapshot of 400 levels per side on subscribe, then level changes about every 100 ms (~10 book messages/s on ETH swap and 3 on MON swap on 2026-10-24). By default (`OKX_BOOK_CHANNEL=books`), the recorder also subscribes to public `bbo-tbt` (10 ms, 1-level touch in the same `seqId` space) and arbitrates fresher `bbo-tbt` updates onto the merged book between `books` updates, reconciling every touched level back to `books` with zero drift whenever `books` catches up (`seqId >= last_bbo_seq`). On a `books` `prevSeqId` gap, it emits an empty book snapshot unseed marker and resubscribes `books` for a fresh venue snapshot (exiting after 3 consecutive gaps so systemd forces a clean reconnect).
+- **VIP 10 ms depth channels (`books50-l2-tbt`, `books-l2-tbt`):** setting `OKX_BOOK_CHANNEL` to `books50-l2-tbt` (VIP4+, 50 levels) or `books-l2-tbt` (VIP5+, 400 levels) authenticates the WebSocket with `op: "login"` using `OKX_API_KEY`, `OKX_API_SECRET`, and `OKX_API_PASSPHRASE` before subscribing, skips `bbo-tbt` arbitration because the depth stream already runs at 10 ms, and validates `prevSeqId` continuity with the same empty book snapshot unseed + resubscribe recovery on gaps.
 - **Engine depth cap:** replay and live strategies retain only levels within `max_book_depth_bps` of the midpoint (200 bps default), so MON books are much shallower than OKX sends; see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
 - **Observed archive book reach** (from the venue snapshot of the recorder's last subscribe, 2026-10-24):
 
@@ -120,9 +121,12 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
   | Variable | Default | Notes |
   | --- | --- | --- |
   | `OKX_CATEGORY` | *(none)* | `spot` or `perp`; required per production unit |
-  | `OKX_BOOK_CHANNEL` | `books` | Also accepts `books5`, `bbo-tbt`, `books50-l2-tbt`, `books-l2-tbt` |
-  | `OKX_WS_URL` | `wss://ws.okx.com:8443/ws/v5/public` | Public WebSocket endpoint |
+  | `OKX_BOOK_CHANNEL` | `books` | Default `books` arbitrates 10 ms `bbo-tbt` over 100 ms `books`; also accepts `books5`, `bbo-tbt`, `books50-l2-tbt` (VIP4+), `books-l2-tbt` (VIP5+) |
+  | `OKX_WS_URL` | `wss://ws.okx.com/ws/v5/public` | Public WebSocket endpoint (default port 443) |
   | `OKX_REST_URL` | `https://www.okx.com` | `/api/v5/public/instruments` lookup |
+  | `OKX_API_KEY` | *(none)* | Required for WS login when `OKX_BOOK_CHANNEL` is `books50-l2-tbt` or `books-l2-tbt` |
+  | `OKX_API_SECRET` | *(none)* | Required for WS login when `OKX_BOOK_CHANNEL` is `books50-l2-tbt` or `books-l2-tbt` |
+  | `OKX_API_PASSPHRASE` | *(none)* | Required for WS login when `OKX_BOOK_CHANNEL` is `books50-l2-tbt` or `books-l2-tbt` |
 
 ### Output
 

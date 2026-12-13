@@ -4,6 +4,7 @@ use crate::level_events::{ArchivedTradeSide, Level, LevelChange, LevelPayload, T
 use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
+use crate::okx_book_merger::{IncrementalBookSeq, MergeOutcome, OkxBookMerger, SeqCheck};
 use crate::recorded_instruments::{RECORDED_INSTRUMENTS_ENV, load_recorded};
 use crate::recorder_common::{
     AvroCodecChoice, ShutdownSignal, WsLevel, env_var_any, initial_lookback_env,
@@ -20,18 +21,23 @@ use monte_venues::okx;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use apache_avro::{Codec, Schema, types::Value};
 use dotenvy::dotenv;
-use futures_util::{Sink, SinkExt, StreamExt, future::try_join_all};
+use futures_util::{Sink, SinkExt, Stream, StreamExt, future::try_join_all};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json, value::RawValue};
 use std::{collections::HashMap, path::PathBuf};
-use tokio::time::{Duration, Instant, interval, sleep_until};
+use tokio::time::{Duration, Instant, interval, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 /// The venue as error messages name it.
 const VENUE: &str = "OKX";
 const OKX_DATA_DIR_NAME: &str = "okx";
-const DEFAULT_WS_URL: &str = "wss://ws.okx.com:8443/ws/v5/public";
+const DEFAULT_WS_URL: &str = "wss://ws.okx.com/ws/v5/public";
 const DEFAULT_BOOK_CHANNEL: &str = "books";
+const BBO_CHANNEL: &str = "bbo-tbt";
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Exit after this many consecutive book sequence gaps on a single market
+/// without an intervening contiguous update, so systemd forces a clean reconnect.
+const MAX_CONSECUTIVE_GAPS: u32 = 3;
 
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
@@ -58,15 +64,32 @@ struct CategoryApp {
     category: OkxCategory,
     ws_url: String,
     book_channel: String,
+    credentials: Option<okx::OkxCredentials>,
     run_seconds: Option<Duration>,
     schema: &'static Schema,
     markets: HashMap<String, MarketRuntime>,
     min_event_timestamp_ns: i64,
     publisher: BestEffortNatsPublisher,
     publisher_session_id: String,
+    /// `instId`s whose `books` channel saw a `prevSeqId` gap and must be
+    /// unsubscribed + resubscribed for a fresh snapshot.
+    resubscribe_books: Vec<String>,
 }
 
 impl CategoryApp {
+    fn arbitrate_bbo(&self) -> bool {
+        self.book_channel == DEFAULT_BOOK_CHANNEL
+    }
+
+    fn market_subscription_args(&self, inst_id: &str) -> Vec<JsonValue> {
+        let mut args = vec![json!({"channel": self.book_channel, "instId": inst_id})];
+        if self.arbitrate_bbo() {
+            args.push(json!({"channel": BBO_CHANNEL, "instId": inst_id}));
+        }
+        args.push(json!({"channel": "trades", "instId": inst_id}));
+        args
+    }
+
     fn from_config(config: Config, schema: &'static Schema) -> Result<Vec<Self>> {
         let lookback_ns = config.initial_lookback.as_nanos().min(i64::MAX as u128) as i64;
         let recording_start_ns = now_timestamp_ns()?;
@@ -101,6 +124,8 @@ impl CategoryApp {
                                 recording_start_ns,
                                 config.segment_duration,
                             )?,
+                            book_state: BookState::for_channel(&config.book_channel),
+                            consecutive_gaps: 0,
                         },
                     ))
                 })
@@ -112,12 +137,14 @@ impl CategoryApp {
                 category,
                 ws_url: config.ws_url.clone(),
                 book_channel: config.book_channel.clone(),
+                credentials: config.credentials.clone(),
                 run_seconds: config.run_seconds,
                 schema,
                 markets,
                 min_event_timestamp_ns,
                 publisher: publisher.clone(),
                 publisher_session_id: publisher_session_id.clone(),
+                resubscribe_books: Vec::new(),
             });
         }
         if apps.is_empty() {
@@ -138,16 +165,16 @@ impl CategoryApp {
         let (mut ws, receive_clock) = connect_websocket(&self.ws_url)
             .await
             .with_context(|| format!("failed to connect {}", self.ws_url))?;
+        let venue_label = format!("OKX {}", self.category.as_str());
+
+        if let Some(ref credentials) = self.credentials {
+            authenticate_websocket(&mut ws, credentials, &venue_label).await?;
+        }
 
         let args = self
             .markets
             .values()
-            .flat_map(|market| {
-                [
-                    json!({"channel": self.book_channel, "instId": market.config.inst_id}),
-                    json!({"channel": "trades", "instId": market.config.inst_id}),
-                ]
-            })
+            .flat_map(|market| self.market_subscription_args(&market.config.inst_id))
             .collect::<Vec<_>>();
         ws.send(Message::Text(
             json!({
@@ -168,7 +195,6 @@ impl CategoryApp {
         // Editing the recorded instruments file adds its new instruments.
         let mut config_refresh =
             spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
-        let venue_label = format!("OKX {}", self.category.as_str());
         loop {
             tokio::select! {
                 _ = rotate_tick.tick() => {
@@ -209,10 +235,39 @@ impl CategoryApp {
                     .await?;
                 }
             }
-            // Publish what the frames, timers and snapshots just handled gathered.
+            // Publish what the frames, timers and snapshots just handled gathered
+            // before sending any outbound gap-recovery resubscribes.
             self.flush_live()?;
+            self.resubscribe_lost_books(&mut ws).await?;
         }
 
+        Ok(())
+    }
+
+    async fn resubscribe_lost_books<S>(&mut self, ws: &mut S) -> Result<()>
+    where
+        S: Sink<Message, Error = WsError> + Unpin,
+    {
+        if self.resubscribe_books.is_empty() {
+            return Ok(());
+        }
+        let inst_ids = std::mem::take(&mut self.resubscribe_books);
+        let args: Vec<JsonValue> = inst_ids
+            .iter()
+            .map(|inst_id| json!({"channel": self.book_channel, "instId": inst_id}))
+            .collect();
+        for op in ["unsubscribe", "subscribe"] {
+            ws.send(Message::Text(
+                json!({
+                    "op": op,
+                    "args": args,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .with_context(|| format!("failed to {op} OKX {} after book gap", self.category.as_str()))?;
+        }
         Ok(())
     }
 
@@ -256,10 +311,7 @@ impl CategoryApp {
         ws.send(Message::Text(
             json!({
                 "op": "subscribe",
-                "args": [
-                    {"channel": self.book_channel, "instId": market.inst_id},
-                    {"channel": "trades", "instId": market.inst_id},
-                ],
+                "args": self.market_subscription_args(&market.inst_id),
             })
             .to_string()
             .into(),
@@ -271,6 +323,7 @@ impl CategoryApp {
 
     fn add_market(&mut self, config: &Config, market: MarketConfig) -> Result<()> {
         let recording_start_ns = now_timestamp_ns()?;
+        let book_state = BookState::for_channel(&self.book_channel);
         self.markets.insert(
             market.inst_id.clone(),
             MarketRuntime {
@@ -292,6 +345,8 @@ impl CategoryApp {
                     recording_start_ns,
                     config.segment_duration,
                 )?,
+                book_state,
+                consecutive_gaps: 0,
             },
         );
         Ok(())
@@ -374,23 +429,141 @@ impl CategoryApp {
     fn handle_books(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
         let message: WsBooksMessage =
             serde_json::from_str(text).context("failed to decode OKX books message")?;
+        let channel = message.arg.channel.as_str();
         for book in message.data {
             let inst_id = normalize_inst_id(&message.arg.inst_id);
             let Some(market) = self.markets.get_mut(&inst_id) else {
                 continue;
             };
-            let timestamp_ns = timestamp_ms_str_to_ns(&book.timestamp_ms)?;
+            let ts_ms = parse_i64_str(&book.timestamp_ms)?;
+            let timestamp_ns = timestamp_ms_to_ns(VENUE, ts_ms)?;
+            let source_sequence = json_i64(book.sequence_id.as_ref());
             // Unlike trades, book snapshots and updates are not dropped as
             // older than the lookback: a consumer applies each update to the
             // book the records before it built.
+            let (payload, event_source_sequence) = match market.book_state {
+                BookState::Merged(ref mut merger) => {
+                    let outcome = if channel == BBO_CHANNEL {
+                        let best_bid = first_level_from_ws(book.bids, "book bid")?;
+                        let best_ask = first_level_from_ws(book.asks, "book ask")?;
+                        merger.apply_bbo_tbt(source_sequence, ts_ms, best_bid, best_ask)
+                    } else {
+                        let bids = levels_from_ws(book.bids, "book bid")?;
+                        let asks = levels_from_ws(book.asks, "book ask")?;
+                        let prev_sequence = json_i64(book.prev_sequence_id.as_ref());
+                        match message.action.as_deref().unwrap_or("snapshot") {
+                            "snapshot" => {
+                                self.resubscribe_books.retain(|id| id != &inst_id);
+                                merger.apply_books_snapshot(source_sequence, ts_ms, &bids, &asks)
+                            }
+                            "update" => {
+                                let res = merger.apply_books_update(
+                                    source_sequence,
+                                    prev_sequence,
+                                    ts_ms,
+                                    &bids,
+                                    &asks,
+                                );
+                                if merger.is_seeded() {
+                                    market.consecutive_gaps = 0;
+                                }
+                                res
+                            }
+                            other => bail!("unsupported OKX book action {other}"),
+                        }
+                    };
+                    match outcome {
+                        MergeOutcome::None => continue,
+                        MergeOutcome::Snapshot { bids, asks } => {
+                            (OkxPayload::Snapshot { bids, asks }, source_sequence)
+                        }
+                        MergeOutcome::L2Update { changes } => {
+                            (OkxPayload::L2Update { changes }, source_sequence)
+                        }
+                        MergeOutcome::SequenceGap { expected, got } => {
+                            market.consecutive_gaps += 1;
+                            if market.consecutive_gaps >= MAX_CONSECUTIVE_GAPS {
+                                bail!(
+                                    "OKX {} {inst_id} {channel} hit {MAX_CONSECUTIVE_GAPS} consecutive sequence gaps (expected prevSeqId={expected}, got {got})",
+                                    self.category.as_str()
+                                );
+                            }
+                            eprintln!(
+                                "OKX {} {inst_id} {channel} sequence gap ({}/{MAX_CONSECUTIVE_GAPS}): expected prevSeqId={expected}, got {got}; unseeding and resubscribing",
+                                self.category.as_str(),
+                                market.consecutive_gaps
+                            );
+                            if !self.resubscribe_books.contains(&inst_id) {
+                                self.resubscribe_books.push(inst_id.clone());
+                            }
+                            (
+                                OkxPayload::Snapshot {
+                                    bids: Vec::new(),
+                                    asks: Vec::new(),
+                                },
+                                None,
+                            )
+                        }
+                    }
+                }
+                BookState::Incremental(ref mut seq) => {
+                    let prev_sequence = json_i64(book.prev_sequence_id.as_ref());
+                    match message.action.as_deref().unwrap_or("snapshot") {
+                        "snapshot" => {
+                            self.resubscribe_books.retain(|id| id != &inst_id);
+                            seq.on_snapshot(source_sequence);
+                            (payload_from_ws_book(book, Some("snapshot"))?, source_sequence)
+                        }
+                        "update" => match seq.on_update(source_sequence, prev_sequence) {
+                            SeqCheck::Ok => {
+                                market.consecutive_gaps = 0;
+                                if book.bids.is_empty() && book.asks.is_empty() {
+                                    continue;
+                                }
+                                (payload_from_ws_book(book, Some("update"))?, source_sequence)
+                            }
+                            SeqCheck::DropUnseeded => continue,
+                            SeqCheck::Gap { expected, got } => {
+                                market.consecutive_gaps += 1;
+                                if market.consecutive_gaps >= MAX_CONSECUTIVE_GAPS {
+                                    bail!(
+                                        "OKX {} {inst_id} {channel} hit {MAX_CONSECUTIVE_GAPS} consecutive sequence gaps (expected prevSeqId={expected}, got {got})",
+                                        self.category.as_str()
+                                    );
+                                }
+                                eprintln!(
+                                    "OKX {} {inst_id} {channel} sequence gap ({}/{MAX_CONSECUTIVE_GAPS}): expected prevSeqId={expected}, got {got}; unseeding and resubscribing",
+                                    self.category.as_str(),
+                                    market.consecutive_gaps
+                                );
+                                if !self.resubscribe_books.contains(&inst_id) {
+                                    self.resubscribe_books.push(inst_id.clone());
+                                }
+                                (
+                                    OkxPayload::Snapshot {
+                                        bids: Vec::new(),
+                                        asks: Vec::new(),
+                                    },
+                                    None,
+                                )
+                            }
+                        },
+                        other => bail!("unsupported OKX book action {other}"),
+                    }
+                }
+                BookState::PassThrough => (
+                    payload_from_ws_book(book, message.action.as_deref())?,
+                    source_sequence,
+                ),
+            };
             market.append_event(OkxEvent {
                 timestamp_ns,
                 received_timestamp_ns,
                 category: self.category,
                 inst_id,
                 symbol: market.config.symbol.clone(),
-                source_sequence: json_i64(book.sequence_id.as_ref()),
-                payload: payload_from_ws_book(book, message.action.as_deref())?,
+                source_sequence: event_source_sequence,
+                payload,
             })?;
         }
         Ok(())
@@ -430,11 +603,108 @@ impl CategoryApp {
     }
 }
 
+/// Authenticate an OKX WebSocket connection before subscribing to VIP book
+/// channels (`books50-l2-tbt`, `books-l2-tbt`).
+async fn authenticate_websocket<S>(
+    ws: &mut S,
+    credentials: &okx::OkxCredentials,
+    venue_label: &str,
+) -> Result<()>
+where
+    S: Sink<Message, Error = WsError> + Stream<Item = Result<Message, WsError>> + Unpin,
+{
+    let login = credentials.ws_login_message(&okx::ws_timestamp_now());
+    timeout(LOGIN_TIMEOUT, async {
+        ws.send(Message::Text(login.to_string().into()))
+            .await
+            .with_context(|| format!("failed to send {venue_label} login"))?;
+        while let Some(frame) = ws.next().await {
+            match frame.with_context(|| format!("{venue_label} websocket error during login"))? {
+                Message::Text(text) => {
+                    if let Some(result) = parse_login_reply(&text, venue_label)? {
+                        return result;
+                    }
+                }
+                Message::Binary(bytes) => {
+                    let text = std::str::from_utf8(&bytes)
+                        .with_context(|| format!("{venue_label} login reply is not UTF-8"))?;
+                    if let Some(result) = parse_login_reply(text, venue_label)? {
+                        return result;
+                    }
+                }
+                Message::Ping(payload) => {
+                    ws.send(Message::Pong(payload))
+                        .await
+                        .with_context(|| format!("failed to send {venue_label} pong during login"))?;
+                }
+                Message::Close(frame) => {
+                    bail!("{venue_label} websocket closed before login completed: {frame:?}");
+                }
+                Message::Pong(_) | Message::Frame(_) => {}
+            }
+        }
+        bail!("{venue_label} websocket closed before login completed");
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "{venue_label} websocket login timed out after {}s",
+            LOGIN_TIMEOUT.as_secs()
+        )
+    })?
+}
+
+/// Parse one text frame received while awaiting OKX's `login` reply.
+/// Returns `Ok(None)` for benign frames (`"pong"`, `event: "notice"`) to keep waiting.
+fn parse_login_reply(text: &str, venue_label: &str) -> Result<Option<Result<()>>> {
+    if text == "pong" {
+        return Ok(None);
+    }
+    let reply: JsonValue = serde_json::from_str(text)
+        .with_context(|| format!("bad {venue_label} login reply: {text}"))?;
+    match reply["event"].as_str() {
+        Some("notice") => Ok(None),
+        Some("login") => {
+            if reply["code"].as_str() == Some("0") {
+                Ok(Some(Ok(())))
+            } else {
+                Ok(Some(Err(anyhow!("{venue_label} websocket login failed: {text}"))))
+            }
+        }
+        Some("error") => Ok(Some(Err(anyhow!("{venue_label} websocket login failed: {text}")))),
+        _ => Ok(Some(Err(anyhow!(
+            "unexpected {venue_label} message during login: {text}"
+        )))),
+    }
+}
+
+enum BookState {
+    /// `books`: arbitrates 10 ms `bbo-tbt` over 100 ms `books` and checks `prevSeqId`.
+    Merged(OkxBookMerger),
+    /// `books50-l2-tbt` / `books-l2-tbt`: 10 ms incremental depth with `prevSeqId` gap detection.
+    Incremental(IncrementalBookSeq),
+    /// `books5` / standalone `bbo-tbt`: snapshot-only channels, pass-through.
+    PassThrough,
+}
+
+impl BookState {
+    fn for_channel(book_channel: &str) -> Self {
+        match book_channel {
+            DEFAULT_BOOK_CHANNEL => Self::Merged(OkxBookMerger::new()),
+            "books50-l2-tbt" | "books-l2-tbt" => Self::Incremental(IncrementalBookSeq::default()),
+            _ => Self::PassThrough,
+        }
+    }
+}
+
 struct MarketRuntime {
     config: MarketConfig,
     /// The live envelope the events of the current socket read gather in.
     live: LiveBatcher,
     writer: BackgroundAvroWriter,
+    book_state: BookState,
+    /// Consecutive `prevSeqId` gaps without an intervening contiguous update.
+    consecutive_gaps: u32,
 }
 
 impl MarketRuntime {
@@ -474,6 +744,9 @@ struct Config {
     initial_lookback: Duration,
     avro_codec: AvroCodecChoice,
     book_channel: String,
+    /// Credentials for WebSocket `login` when `book_channel` requires VIP auth
+    /// (`books50-l2-tbt` or `books-l2-tbt`).
+    credentials: Option<okx::OkxCredentials>,
     /// The one category this process records (`OKX_CATEGORY`), or every
     /// category when unset. Production runs one process per category, so a
     /// connection lost in one cannot hide behind the other keeping the process
@@ -506,6 +779,11 @@ impl Config {
             .map(|value| parse_book_channel(&value))
             .transpose()?
             .unwrap_or_else(|| DEFAULT_BOOK_CHANNEL.to_string());
+        let credentials = if channel_requires_login(&book_channel) {
+            Some(load_ws_credentials(&book_channel)?)
+        } else {
+            None
+        };
         let http = rest_client("the OKX REST client")?;
         let definitions = okx::fetch_definitions(&http, &rest_url, &recorded)
             .await
@@ -527,10 +805,34 @@ impl Config {
             initial_lookback,
             avro_codec,
             book_channel,
+            credentials,
             category,
             markets,
         })
     }
+}
+
+fn channel_requires_login(channel: &str) -> bool {
+    matches!(channel, "books50-l2-tbt" | "books-l2-tbt")
+}
+
+fn load_ws_credentials(book_channel: &str) -> Result<okx::OkxCredentials> {
+    let required = |var: &str| {
+        env_var_any(&[var])
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                anyhow!(
+                    "OKX_BOOK_CHANNEL={book_channel} requires OKX_API_KEY, OKX_API_SECRET, and OKX_API_PASSPHRASE (missing {var})"
+                )
+            })
+    };
+    Ok(okx::OkxCredentials {
+        api_key: required("OKX_API_KEY")?,
+        secret_key: required("OKX_API_SECRET")?,
+        passphrase: required("OKX_API_PASSPHRASE")?,
+        simulated: false,
+    })
 }
 
 /// Refuse a swap whose contract value `instrument-metadata.json` lacks or
@@ -744,6 +1046,8 @@ struct WsBook<'a> {
     timestamp_ms: String,
     #[serde(rename = "seqId", default)]
     sequence_id: Option<JsonValue>,
+    #[serde(rename = "prevSeqId", default)]
+    prev_sequence_id: Option<JsonValue>,
     #[serde(default, borrow)]
     bids: Vec<WsLevel<'a>>,
     #[serde(default, borrow)]
@@ -814,21 +1118,31 @@ fn new_background(
     )
 }
 
+fn parse_ws_level(level: WsLevel<'_>, field: &str) -> Result<Level> {
+    let price = level
+        .price
+        .ok_or_else(|| anyhow!("OKX {field} missing price"))?;
+    let size = level
+        .size
+        .ok_or_else(|| anyhow!("OKX {field} missing size"))?;
+    Ok(Level {
+        price: parse_decimal_f64(VENUE, &price, field)?,
+        size: parse_decimal_f64(VENUE, &size, field)?,
+    })
+}
+
+fn first_level_from_ws(values: Vec<WsLevel<'_>>, field: &str) -> Result<Option<Level>> {
+    values
+        .into_iter()
+        .next()
+        .map(|level| parse_ws_level(level, field))
+        .transpose()
+}
+
 fn levels_from_ws(values: Vec<WsLevel<'_>>, field: &str) -> Result<Vec<Level>> {
     values
         .into_iter()
-        .map(|level| {
-            let price = level
-                .price
-                .ok_or_else(|| anyhow!("OKX {field} missing price"))?;
-            let size = level
-                .size
-                .ok_or_else(|| anyhow!("OKX {field} missing size"))?;
-            Ok(Level {
-                price: parse_decimal_f64(VENUE, &price, field)?,
-                size: parse_decimal_f64(VENUE, &size, field)?,
-            })
-        })
+        .map(|level| parse_ws_level(level, field))
         .collect()
 }
 
@@ -913,9 +1227,16 @@ mod tests {
         WsBook {
             timestamp_ms: "1782694863000".to_string(),
             sequence_id: Some(json!(12345)),
+            prev_sequence_id: None,
             bids: bids.into_iter().map(level).collect(),
             asks: asks.into_iter().map(level).collect(),
         }
+    }
+
+    #[test]
+    fn default_ws_url_uses_port_443_without_deprecated_8443() {
+        assert_eq!(DEFAULT_WS_URL, "wss://ws.okx.com/ws/v5/public");
+        assert!(!DEFAULT_WS_URL.contains(":8443"));
     }
 
     #[test]
@@ -931,6 +1252,11 @@ mod tests {
             assert!(is_book_channel(channel));
         }
         assert!(parse_book_channel("trades").is_err());
+        assert!(channel_requires_login("books50-l2-tbt"));
+        assert!(channel_requires_login("books-l2-tbt"));
+        assert!(!channel_requires_login("books"));
+        assert!(!channel_requires_login("books5"));
+        assert!(!channel_requires_login("bbo-tbt"));
     }
 
     #[test]
@@ -1111,6 +1437,47 @@ mod tests {
             let value = event.to_avro(sequence_number as i64);
             assert!(value.validate(&schema), "{value:?}");
         }
+    }
+
+    #[test]
+    fn parse_login_reply_handles_all_frame_types() {
+        assert!(parse_login_reply("pong", "OKX spot").unwrap().is_none());
+        assert!(
+            parse_login_reply(r#"{"event":"notice","code":"64008","msg":"upgrade"}"#, "OKX spot")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_login_reply(r#"{"event":"login","code":"0","msg":""}"#, "OKX spot")
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+        assert!(
+            parse_login_reply(
+                r#"{"event":"login","code":"60009","msg":"Login failed"}"#,
+                "OKX spot"
+            )
+            .unwrap()
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            parse_login_reply(
+                r#"{"event":"error","code":"60009","msg":"Login failed"}"#,
+                "OKX spot"
+            )
+            .unwrap()
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            parse_login_reply(r#"{"event":"subscribe","arg":{}}"#, "OKX spot")
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert!(parse_login_reply("{not json", "OKX spot").is_err());
     }
 }
 
