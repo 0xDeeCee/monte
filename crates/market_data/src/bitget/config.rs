@@ -1,5 +1,6 @@
 //! Configuration and startup resolution for the Bitget market-data recorder.
 
+use crate::merged_book::DepthSpec;
 use crate::recorded_instruments::load_recorded;
 use crate::recorder_common::{
     AvroCodecChoice, env_var_any, initial_lookback_env, market_data_root_env,
@@ -11,8 +12,65 @@ use std::path::PathBuf;
 use tokio::time::Duration;
 
 pub(crate) const BITGET_DATA_DIR_NAME: &str = "bitget";
-pub(crate) const DEFAULT_WS_URL: &str = "wss://ws.bitget.com/v3/ws/public";
-pub(crate) const DEFAULT_BOOK_CHANNEL: &str = "books50";
+pub(crate) const DEFAULT_WS_URL: &str = "wss://ws.bitget.com/v3/ws/public/sbe";
+pub(crate) const DEFAULT_BOOK_CHANNELS: [BookChannel; 2] =
+    [BookChannel::Books1, BookChannel::Books50];
+
+/// Bitget v3 public WebSocket order-book channels supported by the recorder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BookChannel {
+    /// Level-1 snapshot on every push (1 ms cadence).
+    Books1,
+    /// Level-5 snapshot on every push (10 ms cadence).
+    Books5,
+    /// Level-50 snapshot + `pseq`/`seq` incremental diffs (20 ms cadence).
+    Books50,
+    /// Full-depth snapshot + `pseq`/`seq` incremental diffs (50 ms cadence).
+    Books,
+}
+
+impl BookChannel {
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        match value.trim() {
+            "books1" => Ok(Self::Books1),
+            "books5" => Ok(Self::Books5),
+            "books50" => Ok(Self::Books50),
+            "books" => Ok(Self::Books),
+            other => bail!(
+                "unsupported Bitget book channel {other:?}; supported channels are \"books1\", \"books5\", \"books50\", and \"books\""
+            ),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Books1 => "books1",
+            Self::Books5 => "books5",
+            Self::Books50 => "books50",
+            Self::Books => "books",
+        }
+    }
+
+    pub(crate) fn depth(self) -> u16 {
+        match self {
+            Self::Books1 => 1,
+            Self::Books5 => 5,
+            Self::Books50 => 50,
+            Self::Books => u16::MAX,
+        }
+    }
+
+    pub(crate) fn is_incremental(self) -> bool {
+        matches!(self, Self::Books50 | Self::Books)
+    }
+
+    pub(crate) fn depth_spec(self) -> DepthSpec {
+        DepthSpec {
+            depth: self.depth(),
+            incremental: self.is_incremental(),
+        }
+    }
+}
 
 pub(crate) fn parse_category(value: &str) -> Result<Category> {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -23,14 +81,24 @@ pub(crate) fn parse_category(value: &str) -> Result<Category> {
     }
 }
 
-pub(crate) fn parse_book_channel(value: &str) -> Result<String> {
-    let channel = value.trim();
-    match channel {
-        "books50" | "books" => Ok(channel.to_string()),
-        other => bail!(
-            "unsupported BITGET_BOOK_CHANNEL={other:?}; supported incremental channels are \"books50\" (default, 20 ms) and \"books\" (full depth, 50 ms)"
-        ),
+pub(crate) fn parse_book_channels(value: &str) -> Result<Vec<BookChannel>> {
+    let mut channels = Vec::new();
+    for raw in value.split(',') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ch = BookChannel::parse(trimmed)?;
+        if !channels.contains(&ch) {
+            channels.push(ch);
+        }
     }
+    if channels.is_empty() {
+        bail!(
+            "BITGET_BOOK_CHANNELS / BITGET_BOOK_CHANNEL must list at least one channel (\"books1\", \"books5\", \"books50\", or \"books\")"
+        );
+    }
+    Ok(channels)
 }
 
 #[derive(Clone, Debug)]
@@ -38,7 +106,7 @@ pub(crate) struct Config {
     pub(crate) data_dir: PathBuf,
     pub(crate) spot_ws_url: String,
     pub(crate) perp_ws_url: String,
-    pub(crate) book_channel: String,
+    pub(crate) book_channels: Vec<BookChannel>,
     pub(crate) run_seconds: Option<Duration>,
     pub(crate) segment_duration: Option<Duration>,
     pub(crate) initial_lookback: Duration,
@@ -70,9 +138,9 @@ impl Config {
             .unwrap_or_else(|| DEFAULT_WS_URL.to_string());
         let rest_url = env_var_any(&["BITGET_REST_URL"])
             .unwrap_or_else(|| bitget::DEFAULT_REST_URL.to_string());
-        let book_channel = match env_var_any(&["BITGET_BOOK_CHANNEL"]) {
-            Some(raw) => parse_book_channel(&raw)?,
-            None => DEFAULT_BOOK_CHANNEL.to_string(),
+        let book_channels = match env_var_any(&["BITGET_BOOK_CHANNELS", "BITGET_BOOK_CHANNEL"]) {
+            Some(raw) => parse_book_channels(&raw)?,
+            None => DEFAULT_BOOK_CHANNELS.to_vec(),
         };
         let run_seconds = run_seconds_env()?;
         let segment_duration = parse_segment_duration_env()?;
@@ -88,6 +156,20 @@ impl Config {
         }
         if recorded.is_empty() {
             bail!("the recorded instruments list no Bitget market");
+        }
+        let has_spot = recorded.iter().any(|m| m.category == Category::Spot);
+        let has_perp = recorded.iter().any(|m| m.category == Category::Perp);
+        let uses_sbe =
+            (has_spot && spot_ws_url.contains("/sbe")) || (has_perp && perp_ws_url.contains("/sbe"));
+        if uses_sbe
+            && book_channels
+                .iter()
+                .any(|ch| matches!(ch, BookChannel::Books5 | BookChannel::Books))
+        {
+            bail!(
+                "Bitget SBE ({DEFAULT_WS_URL}) supports only \"books1\" and \"books50\"; \
+                 set BITGET_WS_URL=wss://ws.bitget.com/v3/ws/public to use \"books5\" or \"books\""
+            );
         }
         let client = rest_client("Bitget")?;
         let definitions = bitget::fetch_definitions(&client, &rest_url, &recorded)
@@ -115,7 +197,7 @@ impl Config {
             data_dir,
             spot_ws_url,
             perp_ws_url,
-            book_channel,
+            book_channels,
             run_seconds,
             segment_duration,
             initial_lookback,

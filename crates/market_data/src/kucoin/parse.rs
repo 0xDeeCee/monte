@@ -18,6 +18,9 @@ struct Envelope<'a> {
     /// Topic (`"obu.SPOT"`, `"obu.FUTURES"`, `"trade.SPOT"`, `"trade.FUTURES"`).
     #[serde(rename = "T", default, borrow, deserialize_with = "raw_field")]
     topic: Option<&'a RawValue>,
+    /// OBU depth tag (`"1"`, `"increment@10ms"`).
+    #[serde(rename = "dp", default, borrow, deserialize_with = "raw_field")]
+    depth: Option<&'a RawValue>,
     /// OBU message kind (`"snapshot"` or `"delta"`).
     #[serde(rename = "t", default, borrow, deserialize_with = "raw_field")]
     kind: Option<&'a RawValue>,
@@ -151,16 +154,29 @@ pub(crate) fn parse_message(raw: &str) -> Result<ParsedMessage<KucoinTradeExtra>
             .ok_or_else(|| anyhow!("KuCoin {topic} message missing d payload"))?;
         let obu: ObuData<'_> = serde_json::from_str(data.get())
             .with_context(|| format!("invalid KuCoin {topic} payload"))?;
+        let dp_raw = env
+            .depth
+            .filter(|raw| raw.get().trim() != "null")
+            .ok_or_else(|| anyhow!("KuCoin {topic} message missing dp field"))?;
+        let dp_cow = raw_str(dp_raw);
+        let dp_str = dp_cow.as_deref().unwrap_or_else(|| dp_raw.get().trim());
+        let (depth, incremental) = match dp_str {
+            "1" => (1_u16, false),
+            "increment@10ms" => (500_u16, true),
+            other => bail!("unsupported KuCoin {topic} depth {other:?}"),
+        };
         let kind = env.kind.and_then(raw_str);
         let full = match kind.as_deref() {
             Some("snapshot") => true,
-            Some("delta") => false,
+            Some("delta") if incremental => false,
             other => bail!("unsupported KuCoin {topic} message kind {other:?}"),
         };
         let bids = parse_levels(&obu.bids, full)?;
         let asks = parse_levels(&obu.asks, full)?;
         return Ok(ParsedMessage::Obu(ObuUpdate {
             pair: obu.symbol,
+            depth,
+            incremental,
             full,
             first_seq: obu.seq_start,
             last_seq: obu.seq_end,
@@ -342,6 +358,8 @@ mod tests {
             panic!("expected obu");
         };
         assert!(!obu.full);
+        assert!(obu.incremental);
+        assert_eq!(obu.depth, 500);
         assert_eq!(obu.pair, "XBTUSDTM");
         assert_eq!(obu.first_seq, 1751220938084);
         assert_eq!(obu.last_seq, 1751220938165);
@@ -360,6 +378,31 @@ mod tests {
                 },
             ]
         );
+
+        let bbo = r#"{
+            "T": "obu.SPOT",
+            "dp": "1",
+            "t": "snapshot",
+            "P": 1796658183076127700,
+            "d": {
+                "s": "BTC-USDT",
+                "M": 1796658183075000000,
+                "O": 42321755900,
+                "C": 42321755900,
+                "b": [["47682.4", "0.5"]],
+                "a": [["47682.5", "0.75"]]
+            }
+        }"#;
+        let ParsedMessage::Obu(obu) = parse_message(bbo).unwrap() else {
+            panic!("expected obu bbo");
+        };
+        assert!(obu.full);
+        assert!(!obu.incremental);
+        assert_eq!(obu.depth, 1);
+        assert_eq!(obu.first_seq, 42321755900);
+        assert_eq!(obu.last_seq, 42321755900);
+        assert_eq!(obu.bids, vec![Level { price: 47682.4, size: 0.5 }]);
+        assert_eq!(obu.asks, vec![Level { price: 47682.5, size: 0.75 }]);
     }
 
     #[test]

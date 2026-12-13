@@ -140,6 +140,7 @@ impl SequencedLocalBook {
 
     /// Check whether an incremental update `(first_seq, last_seq)` connects to
     /// the current book state.
+    #[cfg(test)]
     pub(crate) fn check_sequence(&self, first_seq: i64, last_seq: i64) -> Option<SequenceCheck> {
         let prev = self.last_update_id?;
         if last_seq <= prev {

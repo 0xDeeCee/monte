@@ -219,6 +219,11 @@ pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
             let obu: WsObuResult<'_> = serde_json::from_str(result.get())
                 .with_context(|| format!("failed to parse Gate {channel} payload"))?;
             let pair = pair_from_obu_stream(&obu.s)?.to_string();
+            let depth = obu
+                .s
+                .rsplit_once('.')
+                .and_then(|(_, d)| d.parse::<u16>().ok())
+                .unwrap_or(50);
             let timestamp_ns = if let Some(us) = obu.t_us {
                 timestamp_us_to_ns(us)?
             } else if let Some(ms) = obu.t {
@@ -230,6 +235,8 @@ pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
             let asks = parse_levels(&obu.a, "ask")?;
             Ok(ParsedMessage::Obu(ObuUpdate {
                 pair,
+                depth,
+                incremental: true,
                 full: obu.full,
                 first_seq: obu.first_u.unwrap_or(obu.u),
                 last_seq: obu.u,

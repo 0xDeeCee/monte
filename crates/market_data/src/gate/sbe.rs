@@ -241,6 +241,10 @@ fn parse_obu(cursor: &mut Cursor<'_>, block_length: usize) -> Result<ParsedMessa
             .ok_or_else(|| anyhow!("Gate SBE OBU message missing timestamp fields"))?
     };
     let pair = pair_from_obu_stream(stream)?.to_string();
+    let depth = stream
+        .rsplit_once('.')
+        .and_then(|(_, d)| d.parse::<u16>().ok())
+        .unwrap_or(50);
     let first_seq = if full || first_id <= 0 {
         last_id
     } else {
@@ -249,6 +253,8 @@ fn parse_obu(cursor: &mut Cursor<'_>, block_length: usize) -> Result<ParsedMessa
 
     Ok(ParsedMessage::Obu(ObuUpdate {
         pair,
+        depth,
+        incremental: true,
         full,
         first_seq,
         last_seq: last_id,

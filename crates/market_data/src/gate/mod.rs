@@ -72,9 +72,14 @@ impl SequencedObuVenue for GateVenue {
         sbe::parse_binary(category, bytes)
     }
 
+    fn depth_levels(obu_depth: &str) -> u16 {
+        obu_depth.parse::<u16>().unwrap_or(50)
+    }
+
     fn subscribe_messages(
         category: &str,
         obu_depth: &str,
+        _fast_obu_depth: Option<&str>,
         pairs: &[String],
         _next_req_id: &mut u64,
     ) -> Vec<serde_json::Value> {

@@ -80,6 +80,7 @@ pub(crate) async fn load_config() -> Result<ObuConfig> {
 
     Ok(common.into_config(
         obu_depth.to_string(),
+        None,
         category.map(Category::as_str),
         markets,
     ))

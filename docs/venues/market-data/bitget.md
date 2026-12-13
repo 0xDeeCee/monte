@@ -5,16 +5,16 @@ Live-only incremental level-book and trade feed for Bitget spot and USDT-settled
 | | |
 | --- | --- |
 | **Products & IDs** | Spot (`BITGET.BTCUSDT`) and USDT-settled linear perpetuals (`BITGET.BTCUSDTP`) |
-| **Book** | Incremental diffs (`books50`, 50 levels/side at 20 ms cadence, `seq`/`pseq`-sequenced) plus 1-minute full book images; capped at `max_book_depth_bps` (200 bps default) |
+| **Book** | Multi-depth SBE merged book: real-time `books1` (BBO, template `1002`) arbitrated over `books50` (20 ms, 50 levels/side, `seq`/`pseq`-sequenced, template `1001`) by shared `seq`, plus 1-minute full book images; capped at `max_book_depth_bps` (200 bps default) |
 | **Trades vs. book** | **Trades lead** — the Engine applies each trade to the book on arrival |
-| **Clock** | Replay on `receivedTimestampNs`; matching-engine `data[].ts` / `data[].T` in `timestampNs` and outer publish `ts` in `eventTimestampNs` (`supports_venue_time`: **yes**) |
+| **Clock** | Replay on `receivedTimestampNs`; matching-engine `ts` in `timestampNs` and SBE microsecond stream-push `sts` (or JSON outer `ts`) in `eventTimestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds from subscribe snapshot and 1-minute book images (live waits for a snapshot, ≤ 60 s); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (0 book lead) · market-data-only |
 | **Units** | Base units (`BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 
 ::: warning Watch out
-- **Reverse-chronological trade batches:** Bitget sends multi-trade `publicTrade` arrays newest-first; the parser reverses each batch before archiving and publishing so rows stay chronological.
+- **Reverse-chronological trade batches:** Bitget sends multi-trade `publicTrade` arrays newest-first on both SBE and JSON; the parser reverses each batch before archiving and publishing so rows stay chronological.
 - **Venue-to-recorder latency bursts:** both book and trade streams share one clock, but transit delay spikes in bursts (up to ~249 ms p99 on spot `books50` and ~308 ms max on perp book in 2026-12-07 recordings).
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
@@ -31,15 +31,16 @@ Live-only incremental level-book and trade feed for Bitget spot and USDT-settled
 
 ### Book
 
-- **Venue endpoint & channels:** Bitget v3 public WebSocket (`wss://ws.bitget.com/v3/ws/public`) with `instType` set to `"spot"` or `"usdt-futures"`, subscribing to `books50` (default, 20 ms cadence) or `books` (full depth / 1,000 levels, 50 ms cadence) plus `publicTrade`.
-- **Incremental diffs (`books50`):** sends a full 50-level-per-side venue snapshot immediately on subscribe (`action: "snapshot"`), followed by `seq`/`pseq`-sequenced level changes at ~20 ms cadence (~48–49 msg/s, `action: "update"`). Bitget explicitly sends `"0"` sizes for levels that leave the top 50.
-- **Minute book images:** the recorder maintains a local book per market and archives a full `Snapshot` row every minute (`timestampNs == receivedTimestampNs`, so `replay::venue_time` returns `None`, and `eventTimestampNs` is `null`) so replay can seed close to any start time.
+- **Venue endpoint & channels:** Bitget v3 public SBE WebSocket (`wss://ws.bitget.com/v3/ws/public/sbe`) with `instType` set to `"spot"` or `"usdt-futures"`, subscribing by default to `books1` (real-time BBO snapshot, SBE template `1002`), `books50` (20 ms 50-level incremental, SBE template `1001`), and `publicTrade` (SBE template `1003`). Control frames are text frames (JSON subscribe/unsubscribe acks and errors, plus plain-text `"ping"`/`"pong"`); market data frames are little-endian SBE binary frames (`opCode=2`, schema v5). Overriding `BITGET_WS_URL=wss://ws.bitget.com/v3/ws/public` falls back to JSON text frames and also supports `books5` (10 ms, 5 levels) and `books` (50 ms, full depth).
+- **Multi-depth arbitration:** `books1` and `books50` share one cross-depth matching-engine `seq` sequence space (same-`seq` BBO snapshots agree 100% with the reconstructed `books50` book). The recorder keeps each subscribed depth in a shared `MergedBook` (`crates/market_data/src/merged_book.rs`) and takes each price from the freshest synced depth whose window reaches it (highest `seq`, tie-broken by deeper depth). Only minimal level diffs against the merged book are archived and published; identical catch-up updates from `books50` are suppressed.
+- **Incremental diffs (`books50`):** sends a full 50-level-per-side venue snapshot immediately on subscribe (`depthAction = 0` on SBE / `action: "snapshot"` on JSON), followed by `seq`/`pseq`-sequenced level changes at ~20 ms cadence (`depthAction = 1` / `action: "update"`). Bitget explicitly sends `0` sizes for levels that leave the top 50.
+- **Minute book images:** the recorder archives the full merged book as a `Snapshot` row every minute (`timestampNs == receivedTimestampNs`, so `replay::venue_time` returns `None`, and `eventTimestampNs` is `null`) so replay can seed close to any start time.
 - **Engine depth cap:** replay and live strategies retain only levels within `max_book_depth_bps` of the midpoint (200 bps default); see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
 
 ### Trades and book alignment
 
-- **Public trades (`publicTrade`):** emits `action: "update"` frames containing an array of trade objects (`i` trade ID, `p` price, `v` base-unit size, `S` `"buy"`/`"sell"` aggressor side, `T` fill timestamp in ms).
-- **Chronological ordering & snapshot filtering:** Bitget sends multi-trade `publicTrade` arrays newest-first; the parser reverses each batch so rows are archived and published chronologically. Any `action: "snapshot"` frame on `publicTrade` is ignored so historical trades are never archived as live prints.
+- **Public trades (`publicTrade`):** SBE template `1003` (or JSON `action: "update"`) emits batches of trades carrying trade ID, price, base-unit size, aggressor side (`0 = buy`, `1 = sell`), and fill timestamp.
+- **Chronological ordering & snapshot filtering:** Bitget sends multi-trade `publicTrade` arrays newest-first on both SBE and JSON; the parser reverses each batch so rows are archived and published chronologically. Any JSON `action: "snapshot"` frame on `publicTrade` is ignored so historical trades are never archived as live prints.
 - **Non-positive prints:** trades without a positive price and size are dropped by the normalizer (`level_events::is_print`), so replay and the live stream agree.
 - **Trades lead the book:** measured on live `BTCUSDT` spot and USDT perpetual streams on 2026-12-07, `publicTrade` publish lag (`outer_ts - T`) was 1 ms p50 (2–5 ms p99), while `books50` pushes on a 20 ms cadence. Across 238 spot trades and 1,771 perpetual trades over 25 s each, 100.0% arrived with `T >= last_book_ts` (0.0% after a book update stamped past the trade).
 - **Local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `true`, so the Engine applies each trade to its local book on arrival.
@@ -48,12 +49,12 @@ Live-only incremental level-book and trade feed for Bitget spot and USDT-settled
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time). Live runs on the strategy's receive time.
-- **Venue timestamps:** millisecond inner matching-engine timestamps (`data[].ts` for `books50`/`books`, `data[].T` for `publicTrade`) are archived in `timestampNs` and exposed as `venue_timestamp_ns` during replay. The outer envelope publish timestamp (`ts`, ms) is preserved in `eventTimestampNs` (`null` when absent on the wire or on synthetic minute images).
+- **Venue timestamps:** matching-engine timestamps (`ts` µs on SBE, accurate to ms; `data[].ts` / `data[].T` ms on JSON) are archived in `timestampNs` and exposed as `venue_timestamp_ns` during replay. The stream service push timestamp (`sts` µs on SBE; outer envelope `ts` ms on JSON) is preserved in `eventTimestampNs` (`null` when absent on the wire or on synthetic minute images).
 - **Clock stability & `supports_venue_time`:** book and trade timestamps share one matching-engine clock (outer publish lag `pub - inner_ts` is 1–4 ms p50), and the venue-to-recorder delay (`receivedTimestampNs - timestampNs`) grows in bursts: on 2026-12-07 65 s test recordings, trade delay was 59 / 91 / 105 ms (p50 / p90 / p99, 111 ms max) on `BITGET.BTCUSDT` and 57 / 87 / 121 ms (300 ms max; book up to 308 ms max) on `BITGET.BTCUSDTP`, with spot `books50` reaching 249 ms p99 in the live benchmark below. Because both streams share one clock and the trip to the recorder varies in bursts, `supports_venue_time` is `true` (same as Bybit and OKX; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time)).
 
 ## Gaps and Validity
 
-- **`seq`/`pseq` sequence gaps:** on `action: "update"` where `pseq != last_seq`, the recorder invalidates the market's local book, stops archiving incrementals for that market, and sends `unsubscribe` + `subscribe` on the book topic to trigger a fresh `action: "snapshot"`. Three consecutive gaps on one market exit the recorder with an error.
+- **`seq`/`pseq` sequence gaps:** on `books50` (or `books`) updates where `pseq != last_seq`, the recorder invalidates that incremental depth in the `MergedBook` (keeping any synced `books1` BBO live, or emitting an empty `Snapshot` unseed marker if no depth remains synced) and sends `unsubscribe` + `subscribe` on the gapped channel to trigger a fresh snapshot. Three consecutive gaps on one market/channel exit the recorder with an error.
 - **Seeding:** `SourceExchange::feed_waits_for_a_snapshot` is `true` because Bitget writes a full venue snapshot on subscribe and a minute book image from its first recording.
 - **Connection loss, silence, & heartbeats:** heartbeats send plain-text `"ping"` every 20 s and accept `"pong"`. Any WebSocket error, EOF, `Close` frame, or 60 s of silence exits the recorder with an error so systemd restarts it and any recording gap shows in the segment filenames.
 - **Disconnects & backfill:** Bitget is live-only with no backfill.
@@ -99,9 +100,9 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
   | Variable | Default | Notes |
   | --- | --- | --- |
   | `BITGET_CATEGORY` | *(none)* | `spot` or `perp`; required per production unit |
-  | `BITGET_BOOK_CHANNEL` | `books50` | `books50` (20 ms cadence, 50 levels) or `books` (50 ms cadence, full depth) |
-  | `BITGET_SPOT_WS_URL` | `wss://ws.bitget.com/v3/ws/public` | Optional spot WebSocket override (tests default to local fakes) |
-  | `BITGET_PERP_WS_URL` | `wss://ws.bitget.com/v3/ws/public` | Optional perp WebSocket override |
+  | `BITGET_BOOK_CHANNELS` | `books1,books50` | Comma-separated channels to arbitrate (`books1`, `books50` on SBE; also `books5`, `books` when using the JSON endpoint); `BITGET_BOOK_CHANNEL` is accepted as a fallback alias |
+  | `BITGET_SPOT_WS_URL` | `wss://ws.bitget.com/v3/ws/public/sbe` | Optional spot WebSocket override (set to `wss://ws.bitget.com/v3/ws/public` for JSON) |
+  | `BITGET_PERP_WS_URL` | `wss://ws.bitget.com/v3/ws/public/sbe` | Optional perp WebSocket override |
   | `BITGET_WS_URL` | *(none)* | Fallback WebSocket override for both categories |
   | `BITGET_REST_URL` | `https://api.bitget.com` | Optional REST endpoint override |
 
@@ -117,25 +118,26 @@ MARKET_DATA_ROOT/bitget/<category>/events/<SYMBOL>/YYYY/MM/DD/<start>_<end>.avro
 - **Schema:** [bitget_market_event.avsc](../../../crates/market_data/schemas/bitget_market_event.avsc), replayed via `crates/market_data/src/replay/bitget.rs` and the shared `level_archive` reader.
 
 ::: details Venue stream and transport benchmark (2026-12-07)
-Bitget exposes both v3 (`wss://ws.bitget.com/v3/ws/public`) and v2 (`wss://ws.bitget.com/v2/ws/public`) public WebSocket endpoints with multiple depth channels (`books50`, `books`, `books5`, `books1`, `books15`). We benchmarked them side by side on live `BTCUSDT` spot and USDT perpetual streams for 25 seconds each on 2026-12-07 from the same host:
+Bitget exposes v3 SBE (`wss://ws.bitget.com/v3/ws/public/sbe`), v3 JSON (`wss://ws.bitget.com/v3/ws/public`), and v2 JSON (`wss://ws.bitget.com/v2/ws/public`) public WebSocket endpoints with multiple depth channels (`books50`, `books`, `books5`, `books1`, `books15`). We benchmarked the JSON channels side by side on live `BTCUSDT` spot and USDT perpetual streams for 25 seconds each on 2026-12-07 from the same host, and then benchmarked v3 SBE against v3 JSON on 2026-12-13:
 
 | Category | Venue stream / transport | Rate (msg/s) | Avg size (B/msg) | `rx - inner_ts` p50 / p90 / p99 (ms) | `pub - inner_ts` p50 / p99 (ms) | Depth (bids/asks) |
 | --- | --- | ---: | ---: | --- | --- | --- |
-| Spot | **v3 `books50` (20 ms, incremental)** | 47.8 | 587 | 91.0 / 142.0 / 249.0 | 4.0 / 7.0 | 50 / 50 |
+| Spot | v3 `books50` (20 ms, incremental) | 47.8 | 587 | 91.0 / 142.0 / 249.0 | 4.0 / 7.0 | 50 / 50 |
 | Spot | v3 `books` (50 ms, incremental) | 19.4 | 1305 | 79.0 / 91.0 / 154.0 | 4.0 / 5.0 | 1000 / 1000 |
 | Spot | v3 `books5` (10 ms, snapshot) | 60.0 | 409 | 74.0 / 87.0 / 117.0 | 1.0 / 4.0 | 5 / 5 |
 | Spot | v3 `books1` (1 ms, snapshot) | 97.2 | 222 | 93.0 / 142.0 / 333.0 | 2.0 / 6.0 | 1 / 1 |
 | Spot | v2 `books` (50 ms, incremental) | 19.5 | 1090 | 82.0 / 101.0 / 168.0 | 2.0 / 5.0 | 500 / 500 |
 | Spot | v2 `books15` (100 ms, snapshot) | 9.9 | 885 | 98.0 / 168.0 / 252.0 | 2.0 / 4.0 | 15 / 15 |
-| Perp | **v3 `books50` (20 ms, incremental)** | 48.6 | 734 | 76.0 / 89.0 / 117.0 | 2.0 / 4.0 | 50 / 50 |
+| Perp | v3 `books50` (20 ms, incremental) | 48.6 | 734 | 76.0 / 89.0 / 117.0 | 2.0 / 4.0 | 50 / 50 |
 | Perp | v3 `books` (50 ms, incremental) | 19.6 | 2735 | 72.0 / 106.0 / 182.0 | 3.0 / 5.0 | 1000 / 1000 |
 | Perp | v3 `books5` (10 ms, snapshot) | 80.5 | 387 | 70.0 / 81.0 / 102.0 | 1.0 / 3.0 | 5 / 5 |
 | Perp | v3 `books1` (1 ms, snapshot) | 248.8 | 224 | 81.0 / 100.0 / 127.0 | 1.0 / 4.0 | 1 / 1 |
 | Perp | v2 `books` (100 ms, incremental) | 9.8 | 4397 | 78.0 / 94.0 / 201.0 | 2.0 / 5.0 | 500 / 500 |
 | Perp | v2 `books15` (100 ms, snapshot) | 9.3 | 803 | 74.0 / 99.0 / 229.0 | 2.0 / 5.0 | 15 / 15 |
 
-**Chosen venue stream:** v3 `books50` (20 ms cadence, 50-level-per-side incremental with `seq`/`pseq`) plus `publicTrade` on `wss://ws.bitget.com/v3/ws/public`.
+**Chosen venue stream:** v3 SBE `books1` (real-time BBO snapshot, template `1002`, 80 B/msg) arbitrated over `books50` (20 ms, 50-level-per-side incremental with `seq`/`pseq`, template `1001`) plus `publicTrade` (template `1003`) on `wss://ws.bitget.com/v3/ws/public/sbe`.
 
-- `books50` delivers 2.5× higher update cadence than v3 `books` (20 ms vs 50 ms) and 5× higher cadence than v2 `books` on USDT perpetuals (20 ms vs 100 ms), with ~55–73% smaller messages than v3 `books` and full 50-level depth per side (versus 1 or 5 levels on `books1`/`books5`).
-- Both `books50` and `books` observed 0 sequence gaps and 0 crossed/locked books during benchmarking; `BITGET_BOOK_CHANNEL=books` can be selected if 1,000-level depth is needed at 50 ms cadence.
+- On live USDT perpetuals (`BTCUSDT`, 2026-12-13), SBE `books1` delivered ~5× more BBO updates than JSON `books1` (true tick-by-tick BBO) and arrived ~3.8 ms earlier at p50 on both `books1` and `books50` with compact binary framing and microsecond `sts` publish timestamps, while leading `books50` by 10.9 ms p50 (17.1 ms p90).
+- Arbitrating `books1` over `books50` by Bitget's shared `seq` captures real-time top-of-book freshness alongside 50-level depth (100% exact BBO agreement at identical `seq`).
+- For full 1,000-level depth or 5-level `books5` snapshots, override `BITGET_WS_URL=wss://ws.bitget.com/v3/ws/public` and set `BITGET_BOOK_CHANNELS=books1,books5,books50` (or `books`).
 :::

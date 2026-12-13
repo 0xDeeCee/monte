@@ -4,11 +4,14 @@
 //! Each category (`spot` or `perp`) runs on its own WebSocket connection
 //! (`wss://x-push-spot.kucoin.com` for spot, `wss://x-push-futures.kucoin.com`
 //! for futures), subscribing to `obu` (`depth: "increment@10ms"`, 500-level
-//! in-band snapshot + 10 ms incremental level updates) and `trade`.
+//! in-band snapshot + 10 ms incremental level updates), `obu` (`depth: "1"`,
+//! real-time BBO snapshots arbitrated over `increment@10ms` by `C` sequence),
+//! and `trade`.
 //!
-//! A local order book per market verifies OBU `O`/`C` sequence continuity,
-//! resubscribes on a gap to trigger a fresh `snapshot`, and writes a periodic
-//! minute book image so replay can seed close to any start time.
+//! A multi-depth local order book per market verifies `increment@10ms` `O`/`C`
+//! sequence continuity, resubscribes on a gap to trigger a fresh `snapshot`,
+//! and writes a periodic minute book image so replay can seed close to any
+//! start time.
 
 mod config;
 mod parse;
@@ -60,14 +63,23 @@ impl SequencedObuVenue for KucoinVenue {
         parse::parse_message(text)
     }
 
+    fn depth_levels(obu_depth: &str) -> u16 {
+        match obu_depth {
+            "1" => 1,
+            _ => 500,
+        }
+    }
+
     fn subscribe_messages(
         category: &str,
         obu_depth: &str,
+        fast_obu_depth: Option<&str>,
         pairs: &[String],
         next_req_id: &mut u64,
     ) -> Vec<serde_json::Value> {
         let trade_type = Self::trade_type(category);
-        let mut messages = Vec::with_capacity(pairs.len() * 2);
+        let per_pair = if fast_obu_depth.is_some() { 3 } else { 2 };
+        let mut messages = Vec::with_capacity(pairs.len() * per_pair);
         for pair in pairs {
             let obu_id = Self::alloc_request_id(next_req_id);
             messages.push(json!({
@@ -79,6 +91,18 @@ impl SequencedObuVenue for KucoinVenue {
                 "depth": obu_depth,
                 "rpiFilter": 0,
             }));
+            if let Some(fast_depth) = fast_obu_depth {
+                let fast_id = Self::alloc_request_id(next_req_id);
+                messages.push(json!({
+                    "id": fast_id,
+                    "action": "SUBSCRIBE",
+                    "channel": "obu",
+                    "tradeType": trade_type,
+                    "symbol": pair,
+                    "depth": fast_depth,
+                    "rpiFilter": 0,
+                }));
+            }
             let trade_id = Self::alloc_request_id(next_req_id);
             messages.push(json!({
                 "id": trade_id,

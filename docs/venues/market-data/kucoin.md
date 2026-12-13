@@ -5,7 +5,7 @@ Live-only incremental UTA OBU level-book and trade feed for KuCoin spot and USDT
 | | |
 | --- | --- |
 | **Products & IDs** | Spot (`KUCOIN.BTCUSDT`) and USDT-/USDC-settled linear perpetuals (`KUCOIN.BTCUSDTP`, `KUCOIN.BTCUSDCP`) |
-| **Book** | Incremental UTA OBU diffs (`increment@10ms`, `rpiFilter: 0`, 500 levels/side at 10 ms cadence, `O`/`C`-sequenced) plus 1-minute full book images; capped at `max_book_depth_bps` (200 bps default) |
+| **Book** | Multi-depth merged UTA OBU book: real-time `obu` `depth: "1"` (BBO snapshot) arbitrated over `increment@10ms` (500 levels/side at 10 ms cadence, `O`/`C`-sequenced, `rpiFilter: 0`) by shared `C`, plus 1-minute full book images; capped at `max_book_depth_bps` (200 bps default) |
 | **Trades vs. book** | **Spot leads; futures mixed & inside non-RPI touch** — local trade book-cleaning is **off** |
 | **Clock** | Replay on `receivedTimestampNs`; nanosecond matching-engine `d.M` in `timestampNs` and publish `P` in `eventTimestampNs` (`supports_venue_time`: **no**) |
 | **Seeding & backfill** | Seeds from subscribe snapshot and 1-minute book images (live waits for a snapshot, ≤ 60 s); **live-only** (no backfill) |
@@ -34,9 +34,10 @@ Live-only incremental UTA OBU level-book and trade feed for KuCoin spot and USDT
 
 ### Book
 
-- **Venue endpoints & channels:** UTA WebSocket V2 `obu` (`depth: "increment@10ms"`, `rpiFilter: 0`) and `trade` on `wss://x-push-spot.kucoin.com` (`tradeType: "SPOT"`) and `wss://x-push-futures.kucoin.com` (`tradeType: "FUTURES"`). UTA public push endpoints require no connect token and deliver UTF-8 JSON payloads in WebSocket binary frames.
+- **Venue endpoints & channels:** UTA WebSocket V2 `obu` (`depth: "increment@10ms"`, `rpiFilter: 0`), `obu` (`depth: "1"`, `rpiFilter: 0`), and `trade` on `wss://x-push-spot.kucoin.com` (`tradeType: "SPOT"`) and `wss://x-push-futures.kucoin.com` (`tradeType: "FUTURES"`). UTA public push endpoints require no connect token and deliver UTF-8 JSON payloads in WebSocket binary frames.
+- **Multi-depth arbitration:** `obu` `depth: "1"` (real-time BBO snapshots, `O == C`) and `increment@10ms` (500 levels/side, 10 ms incremental) share one sequence space `C` (same-`C` BBOs agree 100% on both spot and futures). The recorder keeps both in a shared `MergedBook` (`crates/market_data/src/merged_book.rs`), letting `depth: "1"` update the touch in real time ahead of the 10 ms window while `increment@10ms` supplies deeper levels and identical catch-up diffs are suppressed.
 - **OBU (`increment@10ms`):** sends an immediate 500-level-per-side in-band venue snapshot on subscribe (`t: "snapshot"`, `O == C`), followed by 10 ms-aggregated incremental updates (`t: "delta"`) carrying `O` (`sequenceStart`) and `C` (`sequenceEnd`). KuCoin sends zero-size updates for levels that empty or fall outside the top 500.
-- **Minute book images:** the recorder maintains a local book per market (shared `SequencedLocalBook`) and archives a full `Snapshot` row every minute (`timestampNs == receivedTimestampNs`, so `replay::venue_time` returns `None`, and `eventTimestampNs` is `null`) so replay can seed close to any start time.
+- **Minute book images:** the recorder archives the full merged book as a `Snapshot` row every minute (`timestampNs == receivedTimestampNs`, so `replay::venue_time` returns `None`, and `eventTimestampNs` is `null`) so replay can seed close to any start time.
 - **Engine depth cap:** replay and live strategies retain only levels within `max_book_depth_bps` of the midpoint (200 bps default); see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
 
 ### Trades and book alignment
@@ -63,7 +64,7 @@ Live-only incremental UTA OBU level-book and trade feed for KuCoin spot and USDT
 
 ## Gaps and Validity
 
-- **OBU sequence gaps:** on `O > prev_C + 1`, the recorder invalidates the market's local book, emits an empty `Snapshot` marker so live and replay consumers unseed the book, stops archiving incrementals for that market, and sends `UNSUBSCRIBE` + `SUBSCRIBE` on `obu` to trigger a fresh `snapshot`. Three consecutive gaps on one market exit the recorder with an error.
+- **OBU sequence gaps:** on `O > prev_C + 1` in `increment@10ms`, the recorder invalidates the `increment@10ms` depth in the `MergedBook` (keeping any synced `depth: "1"` BBO live, or emitting an empty `Snapshot` marker if no depth remains synced) and sends `UNSUBSCRIBE` + `SUBSCRIBE` on `obu` `increment@10ms` to trigger a fresh `snapshot`. Three consecutive gaps on one market exit the recorder with an error.
 - **Seeding:** `SourceExchange::feed_waits_for_a_snapshot` is `true` because KuCoin writes a full venue snapshot on subscribe and a minute book image from its first recording.
 - **Heartbeats, connection loss, & silence:** the recorder sends application-level pings (`{"id": "...", "type": "ping"}`) every 18 s (matching KuCoin's `welcome` `pingInterval: 18000`). Any WebSocket error, EOF, `Close` frame, or 60 s of silence exits the recorder with an error so systemd restarts it and any recording gap shows in the segment filenames.
 - **Disconnects & backfill:** KuCoin is live-only with no backfill.
@@ -123,7 +124,8 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
   | Variable | Default | Notes |
   | --- | --- | --- |
   | `KUCOIN_CATEGORY` | *(none)* | `spot` or `perp`; required per production unit |
-  | `KUCOIN_OBU_DEPTH` | `increment@10ms` | UTA OBU depth/cadence mode |
+  | `KUCOIN_OBU_DEPTH` | `increment@10ms` | UTA incremental OBU depth/cadence mode |
+  | `KUCOIN_FAST_OBU_DEPTH` | `1` | Fast BBO snapshot depth arbitrated over `KUCOIN_OBU_DEPTH` (`"1"` or `"none"` to disable) |
   | `KUCOIN_SPOT_WS_URL` | `wss://x-push-spot.kucoin.com` | Optional spot WebSocket override (tests default to local fakes) |
   | `KUCOIN_PERP_WS_URL` | `wss://x-push-futures.kucoin.com` | Optional perp WebSocket override |
   | `KUCOIN_WS_URL` | *(none)* | Fallback WebSocket override for both categories |
@@ -158,9 +160,9 @@ KuCoin offers both **UTA WebSocket V2** direct push endpoints (`obu` at `increme
 | Perp | Classic `/contractMarket/level2` (unbatched) | 1984.9 | 184 | 69.23 / 76.33 / 269.29 | — |
 | Perp | Classic `/contractMarket/level2Depth50` (100 ms) | 9.6 | 983 | 71.43 / 72.23 / 74.10 | — |
 
-**Chosen venue stream:** UTA WebSocket V2 `obu` (`increment@10ms`, 500 levels) plus `trade`.
+**Chosen venue stream:** UTA WebSocket V2 `obu` (`depth: "1"`, real-time BBO snapshot) arbitrated over `obu` (`increment@10ms`, 500 levels) plus `trade`.
 
-- Compared with 100 ms `depth=50` snapshots (UTA or Classic), `increment@10ms` delivers 10× deeper books (500 vs 50 levels), 10× finer update cadence (10 ms vs 100 ms), 3.8–4.2× smaller messages, and 4.2 ms lower p50 latency on perpetuals.
-- Compared with Classic unbatched `level2`, UTA `increment@10ms` avoids the 17–23× higher message rate (1,050–1,985 msg/s per symbol), delivers nearly 2–3× lower p99 latency (93–96 ms vs 180–269 ms), requires no `bullet-public` token refresh, and pushes an in-band WebSocket snapshot on subscribe — avoiding Classic Spot's authenticated REST full-snapshot requirement (`/api/v3/market/orderbook/level2` requires signed API credentials).
-- UTA `obu` (`depth=1`) is BBO-only and lacks depth for depth-spread and book signals.
+- Arbitrating `depth: "1"` (`P - M` p50 1.29–1.39 ms) over `increment@10ms` (`P - M` p50 4.18–7.01 ms) by KuCoin's shared `C` sequence delivers 500-level depth plus 3–6 ms faster BBO (100% exact BBO agreement at identical `C`).
+- Compared with 100 ms `depth=50` snapshots (UTA or Classic), `increment@10ms` delivers 10× deeper books (500 vs 50 levels), 10× finer update cadence (10 ms vs 100 ms), and 3.8–4.2× smaller messages.
+- Compared with Classic unbatched `level2`, UTA `increment@10ms` + `depth: "1"` avoids the 17–23× higher message rate (1,050–1,985 msg/s per symbol), delivers nearly 2–3× lower p99 latency (93–96 ms vs 180–269 ms), requires no `bullet-public` token refresh, and pushes an in-band WebSocket snapshot on subscribe — avoiding Classic Spot's authenticated REST full-snapshot requirement (`/api/v3/market/orderbook/level2` requires signed API credentials).
 :::

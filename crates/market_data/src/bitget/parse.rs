@@ -1,6 +1,7 @@
-//! Wire-format parsing for Bitget v3 public WebSocket messages (`books50` /
-//! `books` and `publicTrade`).
+//! Wire-format parsing for Bitget v3 public WebSocket messages (`books1` /
+//! `books5` / `books50` / `books` and `publicTrade`).
 
+use super::config::BookChannel;
 use crate::level_events::{Level, LevelChange, LevelPayload};
 use crate::recorder_common::{
     WsLevel, parse_buy_sell_side, parse_decimal_f64, raw_field, raw_str, timestamp_ms_to_ns,
@@ -28,6 +29,7 @@ pub(crate) enum ParsedMessage {
 pub(crate) struct BookUpdate {
     /// Native Bitget symbol, e.g. `BTCUSDT`.
     pub(crate) venue_symbol: String,
+    pub(crate) channel: BookChannel,
     pub(crate) snapshot: bool,
     pub(crate) seq: i64,
     pub(crate) pseq: Option<i64>,
@@ -203,10 +205,11 @@ pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
         .transpose()?;
 
     match topic.as_ref() {
-        "books50" | "books" => {
+        "books1" | "books5" | "books50" | "books" => {
+            let channel = BookChannel::parse(topic.as_ref())?;
             let snapshot = match action.as_ref() {
                 "snapshot" => true,
-                "update" => false,
+                "update" if channel.is_incremental() => false,
                 other => bail!("unsupported Bitget {topic} action {other:?}"),
             };
             let entries: Vec<WsBookEntry<'_>> = serde_json::from_str(data_raw.get())
@@ -224,6 +227,7 @@ pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
                 let asks = parse_levels(&entry.a, "ask")?;
                 books.push(BookUpdate {
                     venue_symbol: venue_symbol.to_string(),
+                    channel,
                     snapshot,
                     seq: entry.seq,
                     pseq: entry.pseq,

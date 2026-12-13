@@ -10,6 +10,7 @@ pub(crate) const KUCOIN_DATA_DIR_NAME: &str = "kucoin";
 pub(crate) const DEFAULT_SPOT_WS_URL: &str = "wss://x-push-spot.kucoin.com";
 pub(crate) const DEFAULT_PERP_WS_URL: &str = "wss://x-push-futures.kucoin.com";
 pub(crate) const DEFAULT_OBU_DEPTH: &str = "increment@10ms";
+pub(crate) const DEFAULT_FAST_OBU_DEPTH: &str = "1";
 
 pub(crate) fn parse_category(value: &str) -> Result<Category> {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -19,6 +20,23 @@ pub(crate) fn parse_category(value: &str) -> Result<Category> {
         }
         other => bail!("unsupported KuCoin category {other}"),
     }
+}
+
+pub(crate) fn parse_fast_obu_depth(value: &str) -> Result<Option<String>> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+    {
+        return Ok(None);
+    }
+    if trimmed == "1" {
+        return Ok(Some(trimmed.to_string()));
+    }
+    bail!(
+        "unsupported KUCOIN_FAST_OBU_DEPTH={trimmed:?}; supported values are \"1\" (default) or \"none\""
+    );
 }
 
 pub(crate) async fn load_config() -> Result<ObuConfig> {
@@ -42,6 +60,10 @@ pub(crate) async fn load_config() -> Result<ObuConfig> {
             depth
         }
         None => DEFAULT_OBU_DEPTH.to_string(),
+    };
+    let fast_obu_depth = match env_var_any(&["KUCOIN_FAST_OBU_DEPTH"]) {
+        Some(raw) => parse_fast_obu_depth(&raw)?,
+        None => Some(DEFAULT_FAST_OBU_DEPTH.to_string()),
     };
     let category = env_var_any(&["KUCOIN_CATEGORY"])
         .map(|value| parse_category(&value))
@@ -77,7 +99,12 @@ pub(crate) async fn load_config() -> Result<ObuConfig> {
         })
         .collect::<Result<Vec<_>>>()?;
 
-    Ok(common.into_config(obu_depth, category.map(Category::as_str), markets))
+    Ok(common.into_config(
+        obu_depth,
+        fast_obu_depth,
+        category.map(Category::as_str),
+        markets,
+    ))
 }
 
 /// Every KuCoin perpetual sizes in contracts, so replay and live consumption

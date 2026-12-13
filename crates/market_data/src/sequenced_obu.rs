@@ -6,9 +6,10 @@
 //!
 //! Each venue implements [`SequencedObuVenue`] to supply its config loader,
 //! wire parser, subscribe/resubscribe frames, and heartbeat ping frame. This
-//! module owns the category connection loop, `SequencedLocalBook` gap
-//! detection and empty-snapshot unseed markers, minute book images, hot-add
-//! config refresh, NATS live batching, and rotating Avro archival.
+//! module owns the category connection loop, `MergedBook` multi-depth
+//! arbitration and gap detection, empty-snapshot unseed markers, minute book
+//! images, hot-add config refresh, NATS live batching, and rotating Avro
+//! archival.
 
 use crate::background_avro_writer::BackgroundAvroWriter;
 use crate::config_refresh::{recv_refresh, spawn_config_watcher};
@@ -17,7 +18,8 @@ use crate::level_events::{ArchivedTradeSide, Level, LevelChange, LevelPayload, T
 use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
-use crate::local_book::{SequenceCheck, SequencedLocalBook as LocalBook};
+use crate::local_book::SequenceCheck;
+use crate::merged_book::{DepthSpec, MergedBook, MergedUpdate};
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
 use crate::recorder_common::{
     AvroCodecChoice, IMAGE_TICK, ShutdownSignal, env_var_any, initial_lookback_env,
@@ -67,6 +69,9 @@ pub(crate) struct ObuConfig {
     pub(crate) spot_ws_url: String,
     pub(crate) perp_ws_url: String,
     pub(crate) obu_depth: String,
+    /// Optional fast snapshot-only OBU depth (e.g. KuCoin `"1"` for BBO)
+    /// arbitrated over `obu_depth` by sequence number.
+    pub(crate) fast_obu_depth: Option<String>,
     pub(crate) run_seconds: Option<Duration>,
     pub(crate) segment_duration: Option<Duration>,
     pub(crate) initial_lookback: Duration,
@@ -134,6 +139,7 @@ impl CommonObuEnv {
     pub(crate) fn into_config(
         self,
         obu_depth: String,
+        fast_obu_depth: Option<String>,
         category: Option<&'static str>,
         markets: Vec<MarketConfig>,
     ) -> ObuConfig {
@@ -142,6 +148,7 @@ impl CommonObuEnv {
             spot_ws_url: self.spot_ws_url,
             perp_ws_url: self.perp_ws_url,
             obu_depth,
+            fast_obu_depth,
             run_seconds: self.run_seconds,
             segment_duration: self.segment_duration,
             initial_lookback: self.initial_lookback,
@@ -194,6 +201,11 @@ pub(crate) enum ParsedMessage<E = ()> {
 #[derive(Debug, PartialEq)]
 pub(crate) struct ObuUpdate {
     pub(crate) pair: String,
+    /// Logical depth of this OBU channel (`1`, `50`, `400`, `500`, etc.).
+    pub(crate) depth: u16,
+    /// `true` for the sequenced incremental channel, `false` for snapshot-only
+    /// fast channels (e.g. KuCoin `dp="1"`).
+    pub(crate) incremental: bool,
     pub(crate) full: bool,
     pub(crate) first_seq: i64,
     pub(crate) last_seq: i64,
@@ -259,9 +271,12 @@ pub(crate) trait SequencedObuVenue: Send + Sync + 'static {
             .with_context(|| format!("{} websocket binary message is not UTF-8", Self::LABEL))?;
         Self::parse_message(text)
     }
+    /// Logical depth (levels per side) for a configured OBU depth string.
+    fn depth_levels(obu_depth: &str) -> u16;
     fn subscribe_messages(
         category: &str,
         obu_depth: &str,
+        fast_obu_depth: Option<&str>,
         pairs: &[String],
         next_req_id: &mut u64,
     ) -> Vec<serde_json::Value>;
@@ -295,6 +310,8 @@ pub(crate) struct CategoryApp<V: SequencedObuVenue> {
     category: &'static str,
     ws_url: String,
     obu_depth: String,
+    fast_obu_depth: Option<String>,
+    depth_specs: Vec<DepthSpec>,
     data_dir: PathBuf,
     avro_codec: Codec,
     segment_duration: Option<Duration>,
@@ -310,12 +327,29 @@ pub(crate) struct CategoryApp<V: SequencedObuVenue> {
 }
 
 impl<V: SequencedObuVenue> CategoryApp<V> {
+    fn build_depth_specs(obu_depth: &str, fast_obu_depth: Option<&str>) -> Vec<DepthSpec> {
+        let mut specs = Vec::with_capacity(2);
+        if let Some(fast) = fast_obu_depth {
+            specs.push(DepthSpec {
+                depth: V::depth_levels(fast),
+                incremental: false,
+            });
+        }
+        specs.push(DepthSpec {
+            depth: V::depth_levels(obu_depth),
+            incremental: true,
+        });
+        specs
+    }
+
     pub(crate) fn from_config(config: ObuConfig, schema: &'static Schema) -> Result<Vec<Self>> {
         let lookback_ns = config.initial_lookback.as_nanos().min(i64::MAX as u128) as i64;
         let recording_start_ns = now_timestamp_ns()?;
         let min_event_timestamp_ns = recording_start_ns.saturating_sub(lookback_ns);
         let publisher = BestEffortNatsPublisher::from_env(V::PUBLISHER_NAME);
         let publisher_session_id = new_publisher_session_id(V::EXCHANGE_KEY);
+        let depth_specs =
+            Self::build_depth_specs(&config.obu_depth, config.fast_obu_depth.as_deref());
         let mut apps = Vec::new();
         for category in ["spot", "perp"] {
             let markets = config
@@ -327,6 +361,7 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
                         market.pair.clone(),
                         MarketRuntime::new::<V>(
                             market.clone(),
+                            &depth_specs,
                             schema,
                             config.avro_codec.codec(),
                             config.data_dir.clone(),
@@ -345,6 +380,8 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
                 category,
                 ws_url: config.ws_url_for(category).to_string(),
                 obu_depth: config.obu_depth.clone(),
+                fast_obu_depth: config.fast_obu_depth.clone(),
+                depth_specs: depth_specs.clone(),
                 data_dir: config.data_dir.clone(),
                 avro_codec: config.avro_codec.codec(),
                 segment_duration: config.segment_duration,
@@ -484,6 +521,7 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         let messages = V::subscribe_messages(
             self.category,
             &self.obu_depth,
+            self.fast_obu_depth.as_deref(),
             pairs,
             &mut self.next_request_id,
         );
@@ -528,6 +566,7 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
     {
         if new_config.ws_url_for(self.category) != self.ws_url
             || new_config.obu_depth != self.obu_depth
+            || new_config.fast_obu_depth != self.fast_obu_depth
         {
             eprintln!(
                 "{} websocket or OBU depth changed; restart required to apply settings",
@@ -549,6 +588,7 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
             let pair = market.pair.clone();
             let runtime = MarketRuntime::new::<V>(
                 market,
+                &self.depth_specs,
                 self.schema,
                 self.avro_codec,
                 self.data_dir.clone(),
@@ -596,29 +636,51 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
     }
 
     fn handle_obu(&mut self, obu: ObuUpdate, received_timestamp_ns: i64) -> Result<()> {
+        if !self.depth_specs.iter().any(|spec| spec.depth == obu.depth) {
+            return Ok(());
+        }
         let Some(market) = self.markets.get_mut(&obu.pair) else {
             return Ok(());
         };
-        if obu.full {
-            market.book.reset(&obu.bids, &obu.asks, obu.last_seq);
-            market.last_book_received_ns = Some(received_timestamp_ns);
-            market.next_image_ns = Some(next_image_ns(received_timestamp_ns));
-            market.append_event(
+        if !obu.incremental {
+            let applied =
+                market
+                    .book
+                    .apply_fast_snapshot(obu.depth, obu.last_seq, &obu.bids, &obu.asks)?;
+            return market.emit_merged_update(
+                applied.update,
+                applied.accepted,
                 obu.timestamp_ns,
                 obu.event_timestamp_ns,
                 received_timestamp_ns,
                 Some(obu.last_seq),
-                ObuPayload::Snapshot {
-                    bids: obu.bids,
-                    asks: obu.asks,
-                },
+            );
+        }
+        if obu.full {
+            let merged = market.book.apply_incremental_snapshot(
+                obu.depth,
+                obu.last_seq,
+                &obu.bids,
+                &obu.asks,
             )?;
+            market.last_book_received_ns = Some(received_timestamp_ns);
+            market.next_image_ns = Some(next_image_ns(received_timestamp_ns));
+            return market.emit_merged_update(
+                merged,
+                true,
+                obu.timestamp_ns,
+                obu.event_timestamp_ns,
+                received_timestamp_ns,
+                Some(obu.last_seq),
+            );
+        }
+        if !market.book.is_depth_synced(obu.depth) {
             return Ok(());
         }
-        if !market.book.is_synced() {
-            return Ok(());
-        }
-        match market.book.check_sequence(obu.first_seq, obu.last_seq) {
+        match market
+            .book
+            .check_sequence(obu.depth, obu.first_seq, obu.last_seq)
+        {
             None | Some(SequenceCheck::Stale) => return Ok(()),
             Some(SequenceCheck::Gap {
                 expected_next,
@@ -650,45 +712,42 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
                     V::LAST_SEQ_LABEL,
                     obu.last_seq
                 );
-                market.book.invalidate();
-                market.next_image_ns = None;
-                market.last_book_received_ns = None;
-                // Emit an empty snapshot marker so live and replay consumers
-                // unseed the book until the resubscribe snapshot arrives.
-                market.append_event(
+                let merged = market.book.invalidate_depth(obu.depth)?;
+                if !market.book.is_started() {
+                    market.next_image_ns = None;
+                    market.last_book_received_ns = None;
+                }
+                if !self.resubscribe.contains(&obu.pair) {
+                    self.resubscribe.push(obu.pair);
+                }
+                return market.emit_merged_update(
+                    merged,
+                    false,
                     obu.timestamp_ns,
                     obu.event_timestamp_ns,
                     received_timestamp_ns,
                     None,
-                    ObuPayload::Snapshot {
-                        bids: Vec::new(),
-                        asks: Vec::new(),
-                    },
-                )?;
-                if !self.resubscribe.contains(&obu.pair) {
-                    self.resubscribe.push(obu.pair);
-                }
-                return Ok(());
+                );
             }
             Some(SequenceCheck::Apply) => {
                 market.consecutive_gaps = 0;
-                market.last_book_received_ns = Some(received_timestamp_ns);
             }
         }
+        let depth = obu.depth;
         let timestamp_ns = obu.timestamp_ns;
         let event_timestamp_ns = obu.event_timestamp_ns;
         let last_seq = obu.last_seq;
         let changes = obu.into_changes();
-        market.book.apply(&changes, last_seq);
-        if changes.is_empty() {
-            return Ok(());
-        }
-        market.append_event(
+        let merged = market
+            .book
+            .apply_incremental_delta(depth, last_seq, &changes)?;
+        market.emit_merged_update(
+            merged,
+            true,
             timestamp_ns,
             event_timestamp_ns,
             received_timestamp_ns,
             Some(last_seq),
-            ObuPayload::L2Update { changes },
         )
     }
 
@@ -723,22 +782,22 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
 
     fn write_due_images(&mut self, now_ns: i64) -> Result<()> {
         for market in self.markets.values_mut() {
-            if !market.book.is_synced()
-                || market.next_image_ns.is_none_or(|due_ns| now_ns < due_ns)
-            {
+            if market.next_image_ns.is_none_or(|due_ns| now_ns < due_ns) {
                 continue;
             }
             let Some(last_received_ns) = market.last_book_received_ns else {
                 continue;
             };
+            let Some((bids, asks)) = market.book.image() else {
+                continue;
+            };
             market.next_image_ns = Some(next_image_ns(now_ns));
-            let (bids, asks) = market.book.image();
             // Synthetic minute image: timestamp_ns == received_timestamp_ns so
             // replay::venue_time returns None, and event_timestamp_ns is None.
             market.append_minute_image(
                 now_ns,
                 last_received_ns,
-                market.book.last_update_id(),
+                market.book.seq(),
                 ObuPayload::Snapshot { bids, asks },
             )?;
         }
@@ -772,7 +831,7 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
 
 struct MarketRuntime {
     config: MarketConfig,
-    book: LocalBook,
+    book: MergedBook,
     consecutive_gaps: u32,
     next_image_ns: Option<i64>,
     last_book_received_ns: Option<i64>,
@@ -784,6 +843,7 @@ impl MarketRuntime {
     #[allow(clippy::too_many_arguments)]
     fn new<V: SequencedObuVenue>(
         config: MarketConfig,
+        depth_specs: &[DepthSpec],
         schema: &'static Schema,
         codec: Codec,
         data_dir: PathBuf,
@@ -828,13 +888,60 @@ impl MarketRuntime {
         )?;
         Ok(Self {
             config,
-            book: LocalBook::default(),
+            book: MergedBook::new(depth_specs),
             consecutive_gaps: 0,
             next_image_ns: None,
             last_book_received_ns: None,
             live,
             writer,
         })
+    }
+
+    fn emit_merged_update(
+        &mut self,
+        update: MergedUpdate,
+        accepted: bool,
+        timestamp_ns: i64,
+        event_timestamp_ns: Option<i64>,
+        received_timestamp_ns: i64,
+        source_sequence: Option<i64>,
+    ) -> Result<()> {
+        let started = self.book.is_started();
+        let payload = match update {
+            MergedUpdate::Snapshot { bids, asks } => {
+                if started {
+                    self.last_book_received_ns = Some(received_timestamp_ns);
+                    if self.next_image_ns.is_none() {
+                        self.next_image_ns = Some(next_image_ns(received_timestamp_ns));
+                    }
+                } else {
+                    self.last_book_received_ns = None;
+                    self.next_image_ns = None;
+                }
+                ObuPayload::Snapshot { bids, asks }
+            }
+            MergedUpdate::Changes(changes) if changes.is_empty() => {
+                if !started {
+                    self.last_book_received_ns = None;
+                } else if accepted {
+                    self.last_book_received_ns = Some(received_timestamp_ns);
+                }
+                return Ok(());
+            }
+            MergedUpdate::Changes(changes) => {
+                if accepted {
+                    self.last_book_received_ns = Some(received_timestamp_ns);
+                }
+                ObuPayload::L2Update { changes }
+            }
+        };
+        self.append_event(
+            timestamp_ns,
+            event_timestamp_ns,
+            received_timestamp_ns,
+            source_sequence,
+            payload,
+        )
     }
 
     fn append_event<E: TradeExtra + Send + Sync + 'static>(
