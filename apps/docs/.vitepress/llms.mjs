@@ -125,7 +125,7 @@ function inferExtraSection(relativePath) {
     return "Venues";
   }
   if (relativePath.startsWith("signals/")) {
-    return "Signal Library";
+    return "Signals";
   }
   if (relativePath.startsWith("concepts/")) {
     return "Deep Concepts";
@@ -177,12 +177,17 @@ function buildOrderedSections(pagesByRel, sidebar) {
   };
 
   const promotedGroups = new Map([
-    ["Signal Library", "Signal Library"],
     ["Market Data by Venue", "Market Data Venues"],
     ["Order Entry by Venue", "Order Entry Venues"],
   ]);
 
   for (const group of sidebar || []) {
+    if (group.link) {
+      const rel = sidebarLinkToRelativePath(group.link);
+      if (rel) {
+        addPageToSection(group.text, rel);
+      }
+    }
     // Promote large nested groups into their own top-level sections
     // so llms.txt stays easy to scan.
     for (const item of group.items || []) {
