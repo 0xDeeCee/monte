@@ -6,7 +6,7 @@ Live-only incremental whole-book level and trade feed for Coinbase spot products
 | --- | --- |
 | **Products & IDs** | Spot products (`COINBASE.MONUSD`, `COINBASE.BTCUSD`) |
 | **Book** | Whole-book incremental diffs (`level2`) with a single venue snapshot on subscribe and no periodic images; capped at `max_book_depth_bps` (200 bps default) |
-| **Trades vs. book** | **Book usually leads** — local trade book-cleaning is **off** |
+| **Trades vs. book** | **Mostly trades-first (~90%) on Exchange `matches`, ~73% book-first on pre-switch `market_trades`** — local trade book-cleaning is **off** |
 | **Clock** | Replay on `receivedTimestampNs`; venue event time preserved in `timestampNs` (`supports_venue_time`: **no**) |
 | **Seeding & backfill** | Seeds from `LEVEL_UPDATES_TO_SEED` level updates (no periodic images); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (100 ms book lead) · [Coinbase Order Entry](../order-entry/coinbase.md) |
@@ -15,7 +15,7 @@ Live-only incremental whole-book level and trade feed for Coinbase spot products
 
 ::: warning Watch out
 - **No periodic book images:** Coinbase sends a single full-book snapshot on subscribe and no later images. Consumers joining between recorder restarts build the book from level updates alone (`LEVEL_UPDATES_TO_SEED`), so quiet markets take longer to seed and start with shallower depth.
-- **Book usually leads trades:** unlike most level venues, ~73% of matched BTC-USD trades arrive after the book update showing them. `SourceExchange::trades_lead_the_book` is off, and simulation uses a 100 ms book lead.
+- **Mixed trade-vs-book ordering:** Exchange `matches` arrives ~62 ms faster (median) than Advanced Trade `market_trades` and leads `level2` on ~90% of exact-size matched `BTC-USD` trades, but ~10% (including multi-level sweeps) still arrive after the `level2` update — and earlier `market_trades` archives were ~73% book-first. `SourceExchange::trades_lead_the_book` stays off to avoid double-subtracting book-first fills, and simulation keeps a 100 ms book lead.
 - **Maker side on the wire:** Coinbase stamps each trade's `side` as the maker side; the archive keeps it verbatim and replay/live convert it to aggressor side (`coinbase::TRADE_SIDE`).
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
@@ -32,7 +32,7 @@ Live-only incremental whole-book level and trade feed for Coinbase spot products
 
 ### Book
 
-- **Venue channels:** `level2`, `market_trades`, and `heartbeats` on the Advanced Trade Market Data endpoint (`wss://advanced-trade-ws.coinbase.com`).
+- **Venue channels:** `level2` and `heartbeats` on the Advanced Trade Market Data endpoint (`wss://advanced-trade-ws.coinbase.com`), plus `matches` and `heartbeat` on the Coinbase Exchange WebSocket (`wss://ws-feed.exchange.coinbase.com`).
 - **Subscribe snapshot & incremental updates:** `snapshot` rows replace the full aggregate L2 book; one arrives on subscribe and only then (a recorder restart resubscribes, which brings a new one). The venue guarantees delivery of book updates, and `l2update` rows apply `side`/`price_level`/`new_quantity` updates where `new_quantity` is the new aggregate quantity at that price (`0` removes the level).
 - **One unnamed order per level:** `level2` has no order IDs or per-order quantities, so replay gives each price level one aggregate order, as the live stream does.
 - **Rate:** ~15 book messages/s on ETH and 4 on MON (2026-10-24). Over the 45 minutes the simulation fixtures cover, `COINBASE.MONUSD` had 5,676 book updates and no snapshot.
@@ -45,10 +45,12 @@ Live-only incremental whole-book level and trade feed for Coinbase spot products
 
 ### Trades and book alignment
 
-- **Public trades (`market_trades`):** `Trade` rows arrive several to a message, batched on a short interval. Trades without a positive price and size are archived but dropped by the normalizer (`level_events::is_print`), so replay and the live stream agree; see [Trades](../../architecture/venue-book-messages.md#trades).
+- **Public trades (`matches`):** `Trade` rows come from the Coinbase Exchange `matches` channel so each fill carries `takerOrderId` and `makerOrderId` (nullable in Avro for backwards compatibility with earlier segments recorded from Advanced Trade `market_trades`). Trades without a positive price and size are archived but dropped by the normalizer (`level_events::is_print`), so replay and the live stream agree; see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Maker-side convention:** Coinbase documents a trade's `side` as the maker side, and the archive preserves it. Replay and the live publisher convert it to the aggressor side (`coinbase::TRADE_SIDE`).
-- **Book usually leads trades:** 436 of 598 matched `BTC-USD` trades came after the book change that showed them (by 14 ms at the median, and under 90 ms for 99 in 100). In the older fixtures, 29% and 40% did in 70 seconds of `BTC-USD` and `ETH-USD`. The other 162 trades came first, with their book changes up to 600 ms after.
-- **No local trade book-cleaning:** because the leading-trade pattern is less consistent than on other level venues, `SourceExchange::trades_lead_the_book` is `false`, so the Engine does not apply trades to the Coinbase book; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades) and [Handling Leading Trades](../../analysis/leading-trades.md).
+- **Trade-vs-book timing:**
+  - **Exchange `matches` vs. Advanced Trade `level2` (2026-12-13 live `BTC-USD` recording):** Exchange `matches` arrives ~62.5 ms faster at the median than Advanced Trade `market_trades` (p10 15 ms, p90 92 ms, n = 204). Against `level2` exact-size matches (n = 275), Exchange `matches` led `level2` on **247 / 275 (89.8%)** of trades (median +46.4 ms, p90 +226.4 ms), while **28 / 275 (10.2%)** still arrived after the `level2` update (p10 −1.1 ms, including multi-level sweeps arriving 6.8–8.4 ms after the batched `level2` removal).
+  - **Historical `market_trades` archives:** 436 of 598 (~73%) matched `BTC-USD` trades came after the book change that showed them (by 14 ms at the median, and under 90 ms for 99 in 100). In the older fixtures, 29% and 40% did in 70 seconds of `BTC-USD` and `ETH-USD`. The other 162 trades came first, with their book changes up to 600 ms after.
+- **No local trade book-cleaning:** because ~10% of Exchange `matches` still arrive after the `level2` update (and historical `market_trades` archives were ~73% book-first), `SourceExchange::trades_lead_the_book` remains `false` so the Engine does not double-subtract liquidity on book-first fills; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades) and [Handling Leading Trades](../../analysis/leading-trades.md).
 - **Simulation:** uses `QueueModel::Levels` of changes with a 100 ms book lead (`COINBASE_BOOK_LEAD_NS` in `QueueModel::for_instrument`); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#coinbase).
 
 ### Clock and latency
@@ -59,7 +61,7 @@ Live-only incremental whole-book level and trade feed for Coinbase spot products
 ## Gaps and Validity
 
 - **Seeding:** with no image after the subscribe snapshot, replay and live both build the book from level updates and mark the feed valid after `LEVEL_UPDATES_TO_SEED` updates. On the fixture feeds that takes under a second; a quiet market takes longer and arrives with less depth. See [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
-- **Disconnects & backfill:** Coinbase is live-only with no backfill (see [Data Backfill](../../operations/data-backfill/README.md)). The recorder exits when the connection ends, systemd restarts it, and the restart resubscribes for a new venue snapshot.
+- **Disconnects & backfill:** Coinbase is live-only with no backfill (see [Data Backfill](../../operations/data-backfill/README.md)). The recorder exits when the Advanced Trade `level2` connection ends, systemd restarts it, and the restart resubscribes for a new venue snapshot. The Exchange `matches` connection reconnects in place with exponential backoff so a trade-stream drop does not disturb the L2 book.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
 
 ## Recording and Development
@@ -68,7 +70,7 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
 
 ### Configuration
 
-- **Binary:** `coinbase_recorder` (`crates/market_data/src/coinbase.rs`), run as `monte-recorder-coinbase`, subscribing to `level2`, `market_trades`, and `heartbeats`.
+- **Binary:** `coinbase_recorder` (`crates/market_data/src/coinbase.rs`), run as `monte-recorder-coinbase`, subscribing to `level2` and `heartbeats` on Advanced Trade and `matches` and `heartbeat` on Exchange.
 - **`production-services.json` recorder entry:**
 
   ```json
@@ -98,7 +100,8 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
 
   | Variable | Default | Notes |
   | --- | --- | --- |
-  | `COINBASE_WS_URL` | `wss://advanced-trade-ws.coinbase.com` | Advanced Trade WebSocket endpoint |
+  | `COINBASE_WS_URL` | `wss://advanced-trade-ws.coinbase.com` | Advanced Trade WebSocket endpoint (`level2`, `heartbeats`) |
+  | `COINBASE_EXCHANGE_WS_URL` | `wss://ws-feed.exchange.coinbase.com` | Exchange WebSocket endpoint (`matches`, `heartbeat`) |
   | `COINBASE_REST_URL` | `https://api.exchange.coinbase.com` | Products API (`/products`) lookup |
 
 ### Output
@@ -112,4 +115,5 @@ MARKET_DATA_ROOT/coinbase/events/<product_id>/YYYY/MM/DD/START_STOP.avro
 
 ### Venue documentation
 
-- [Coinbase WebSocket channels](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/websocket/websocket-channels)
+- [Coinbase Advanced Trade WebSocket channels](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/websocket/websocket-channels)
+- [Coinbase Exchange WebSocket channels](https://docs.cdp.coinbase.com/exchange/websocket-feed/channels)

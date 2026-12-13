@@ -26,7 +26,7 @@ recorder.
 | [Bitget](bitget.md) | Off-chain | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | No |
 | [Bybit](bybit.md) | Off-chain | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/bybit.md) |
 | [Crypto.com (CDC)](cdc.md) | Off-chain | Levels (diffs) | Trades lead | Live-only | Signals only | No |
-| [Coinbase](coinbase.md) | Off-chain | Levels (diffs) | Book leads | Live-only | Yes (Levels) | [Yes](../order-entry/coinbase.md) |
+| [Coinbase](coinbase.md) | Off-chain | Levels (diffs) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/coinbase.md) |
 | [Gate](gate.md) | Off-chain | Levels (diffs) | Book leads | Live-only | Yes (Levels) | No |
 | [Kraken](kraken.md) | Off-chain | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/kraken.md) |
 | [KuCoin](kucoin.md) | Off-chain | Levels (diffs) | No local cleaning | Live-only | Signals only | No |

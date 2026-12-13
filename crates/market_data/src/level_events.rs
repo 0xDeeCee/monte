@@ -28,8 +28,8 @@ pub(crate) struct LevelChange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArchivedTradeSide {
     Aggressor,
-    /// Coinbase `market_trades.side`: the resting order's side, which replay
-    /// and the live stream invert.
+    /// Coinbase `matches.side` (and historical `market_trades.side`): the
+    /// resting order's side, which replay and the live stream invert.
     Maker,
 }
 

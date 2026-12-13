@@ -2,7 +2,7 @@
   "type": "record",
   "name": "MarketEvent",
   "namespace": "io.coinbase.marketdata.v1",
-  "doc": "Coinbase Advanced Trade public websocket market data event row stored in an Avro Object Container File.",
+  "doc": "Coinbase public websocket market data event row stored in an Avro Object Container File (level2 from Advanced Trade, matches from Exchange).",
   "fields": [
     {
       "name": "eventType",
@@ -22,7 +22,7 @@
       "name": "sourceSequence",
       "type": ["null", "long"],
       "default": null,
-      "doc": "Coinbase Advanced Trade websocket sequence_num when present in the source envelope."
+      "doc": "Coinbase websocket sequence number (Advanced Trade sequence_num for level2, Exchange sequence for matches) when present in the source message."
     },
     {
       "name": "timestampNs",
@@ -123,7 +123,19 @@
             },
             { "name": "price", "type": "double" },
             { "name": "size", "type": "double" },
-            { "name": "tradeId", "type": "string" }
+            { "name": "tradeId", "type": "string" },
+            {
+              "name": "takerOrderId",
+              "type": ["null", "string"],
+              "default": null,
+              "doc": "Coinbase Exchange taker order ID (UUID), linking multiple fills from one aggressive order."
+            },
+            {
+              "name": "makerOrderId",
+              "type": ["null", "string"],
+              "default": null,
+              "doc": "Coinbase Exchange maker order ID (UUID) of the resting order filled by this match."
+            }
           ]
         }
       ],
