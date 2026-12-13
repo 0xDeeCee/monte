@@ -1134,7 +1134,7 @@ fn old_schema_trade_segments_decode_against_updated_schema_and_replay() {
     {
         let mut writer = apache_avro::Writer::new(&old_schema, &mut buffer);
         writer
-            .add_user_metadata("instrument".to_string(), b"LIGHTER.MONUSDCP".to_vec())
+            .add_user_metadata("instrument".to_string(), b"LIGHTER.MONUSDCP")
             .unwrap();
         writer.append(old_row).unwrap();
         writer.flush().unwrap();

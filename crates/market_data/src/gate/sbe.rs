@@ -111,7 +111,7 @@ impl<'a> Cursor<'a> {
 pub(crate) fn scale_decimal(mantissa: i64, exponent: i8, field: &str) -> Result<f64> {
     let value = if exponent == 0 {
         mantissa as f64
-    } else if exponent < 0 && exponent >= -22 {
+    } else if (-22..0).contains(&exponent) {
         (mantissa as f64) / 10_f64.powi(i32::from(-exponent))
     } else {
         (mantissa as f64) * 10_f64.powi(i32::from(exponent))
