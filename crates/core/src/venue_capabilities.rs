@@ -362,6 +362,22 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             modify: ModifySupport::Unsupported,
             ..NO_ADAPTER
         },
+        // Established from Polymarket CLOB V2 API docs and `Polymarket/rs-clob-client-v2`
+        // (2026-12): `POST /order` returns a CLOB-assigned `orderID` (order hash)
+        // and `DELETE /order` cancels by `orderID` (not a client-assigned ID);
+        // there is no native modify or cancel-replace endpoint; limit orders
+        // support GTC, GTD, FOK, and FAK (IOC) plus optional `postOnly: true`,
+        // so resting orders need not be post-only; user WS `trade` events and
+        // `GET /data/trades` report `fee_rate_bps` and `trader_side`; and
+        // `DELETE /cancel-market-orders` scoped by `market` + `asset_id` cancels
+        // all resting orders on one outcome token and returns the `canceled`
+        // order IDs alongside user WS `CANCELLATION` events.
+        "POLYMARKET" => VenueCapabilities {
+            client_order_ids: false,
+            modify: ModifySupport::Unsupported,
+            cancel_all: true,
+            ..NO_ADAPTER
+        },
         _ => NO_ADAPTER,
     }
 }
@@ -552,6 +568,16 @@ mod tests {
                 false,
                 true,
                 false,
+            ),
+            (
+                "POLYMARKET",
+                false,
+                ModifySupport::Unsupported,
+                true,
+                ModifyPipelining::None,
+                false,
+                true,
+                true,
             ),
         ];
         for (

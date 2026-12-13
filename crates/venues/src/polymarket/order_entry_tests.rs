@@ -1,0 +1,878 @@
+//! Fake-venue integration tests for Polymarket CLOB live order entry.
+//!
+//! Spins up a local mock HTTP + WebSocket server implementing Polymarket's CLOB
+//! V2 endpoints (`/book`, `/markets/{id}`, `/order`, `/cancel-market-orders`,
+//! `/data/orders`, `/data/order/{id}`, `/data/trades`, `/balance-allowance`)
+//! and authenticated User WebSocket channel.
+
+use super::live::{
+    PolymarketLiveConfig, PolymarketNetwork, connect_polymarket_live_venue_with_limits,
+};
+use super::signing::{PolymarketApiCredentials, PolymarketSignatureType};
+use crate::live_session::RecoveryLimits;
+use futures_util::{SinkExt, StreamExt};
+use monte_core::{ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce};
+use monte_execution::{
+    CancelOrderRequest, ExecutionVenue, FillLiquidity, OrderEvent, RejectReason,
+    SubmitOrderRequest,
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::Message;
+
+const TEST_PRIVATE_KEY: &str =
+    "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+const TEST_TOKEN_ID: &str =
+    "680365523289402212777539161929193033256950430613224179496882687630311948288";
+const TEST_CONDITION_ID: &str =
+    "0xf6e7c89ec4b5d3c887ed9b70dfbcac9392e287367783ce475d32e8c16ed9f61c";
+const TEST_INSTRUMENT: &str = "POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172";
+
+#[derive(Default)]
+struct FakeClobState {
+    next_order_seq: u64,
+    open_orders: HashMap<String, Value>,
+    order_statuses: HashMap<String, String>,
+    trades: Vec<Value>,
+    conditional_balance_atoms: u128,
+    collateral_balance_atoms: u128,
+    reject_post_order_with: Option<(u16, String)>,
+    unmatched_next_order: bool,
+    cancel_market_orders_calls: usize,
+    ws_connections: usize,
+}
+
+struct FakeClobServer {
+    rest_url: String,
+    ws_url: String,
+    state: Arc<Mutex<FakeClobState>>,
+    ws_tx: broadcast::Sender<String>,
+    drop_ws_tx: broadcast::Sender<()>,
+}
+
+impl FakeClobServer {
+    fn start(initial_state: FakeClobState) -> Self {
+        let state = Arc::new(Mutex::new(initial_state));
+        let (ws_tx, _) = broadcast::channel::<String>(64);
+        let (drop_ws_tx, _) = broadcast::channel::<()>(16);
+
+        let (rest_addr_tx, rest_addr_rx) = std::sync::mpsc::channel();
+        let (ws_addr_tx, ws_addr_rx) = std::sync::mpsc::channel();
+
+        let state_http = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                rest_addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let st = Arc::clone(&state_http);
+                    tokio::spawn(async move {
+                        handle_http_connection(&mut stream, &st).await;
+                    });
+                }
+            });
+        });
+
+        let state_ws = Arc::clone(&state);
+        let ws_tx_bg = ws_tx.clone();
+        let drop_ws_bg = drop_ws_tx.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                ws_addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let st = Arc::clone(&state_ws);
+                    let mut rx = ws_tx_bg.subscribe();
+                    let mut drop_rx = drop_ws_bg.subscribe();
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        {
+                            let mut guard = st.lock().unwrap();
+                            guard.ws_connections += 1;
+                        }
+                        loop {
+                            tokio::select! {
+                                msg = ws.next() => {
+                                    match msg {
+                                        Some(Ok(Message::Text(txt))) if txt.trim() == "PING" => {
+                                            let _ = ws.send(Message::Text("PONG".into())).await;
+                                        }
+                                        Some(Ok(Message::Text(_))) => {}
+                                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                                        _ => {}
+                                    }
+                                }
+                                push = rx.recv() => {
+                                    if let Ok(payload) = push {
+                                        if ws.send(Message::Text(payload.into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ = drop_rx.recv() => {
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        });
+
+        let rest_addr = rest_addr_rx.recv().unwrap();
+        let ws_addr = ws_addr_rx.recv().unwrap();
+        Self {
+            rest_url: format!("http://{rest_addr}"),
+            ws_url: format!("ws://{ws_addr}/ws/user"),
+            state,
+            ws_tx,
+            drop_ws_tx,
+        }
+    }
+
+    fn config(&self) -> PolymarketLiveConfig {
+        PolymarketLiveConfig {
+            instrument: InstrumentId::from(TEST_INSTRUMENT),
+            token_id: TEST_TOKEN_ID.to_owned(),
+            tick_size: 0.01,
+            network: PolymarketNetwork::Mainnet,
+            signature_type: PolymarketSignatureType::Eoa,
+            funder_address: None,
+            private_key_hex: TEST_PRIVATE_KEY.to_owned(),
+            credentials: PolymarketApiCredentials::new(
+                "00000000-0000-0000-0000-000000000000".to_owned(),
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+                "test-passphrase".to_owned(),
+            )
+            .unwrap(),
+            use_exchange_v3: false,
+            enable_heartbeats: false,
+            rest_url_override: Some(self.rest_url.clone()),
+            ws_url_override: Some(self.ws_url.clone()),
+        }
+    }
+}
+
+async fn handle_http_connection(stream: &mut tokio::net::TcpStream, state: &Arc<Mutex<FakeClobState>>) {
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+        }
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() > 131_072 {
+            return;
+        }
+    };
+    let headers_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let content_length = headers_str
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while raw.len() < body_start + content_length {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let mut lines = headers_str.lines();
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let body_end = (body_start + content_length).min(raw.len());
+    let body = String::from_utf8_lossy(&raw[body_start..body_end]);
+
+    let (status, resp_body) = route_http(method, path, query, &body, state);
+    let response = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+}
+
+fn route_http(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &str,
+    state: &Arc<Mutex<FakeClobState>>,
+) -> (u16, String) {
+    let mut st = state.lock().unwrap();
+    match (method, path) {
+        ("GET", "/book") => (
+            200,
+            json!({
+                "market": TEST_CONDITION_ID,
+                "asset_id": TEST_TOKEN_ID,
+                "tick_size": "0.01",
+                "min_order_size": "5",
+                "neg_risk": false,
+                "bids": [],
+                "asks": []
+            })
+            .to_string(),
+        ),
+        ("GET", p) if p.starts_with("/markets/") => (
+            200,
+            json!({
+                "condition_id": TEST_CONDITION_ID,
+                "market_slug": "btc-updown-5m-1796977800",
+                "enable_order_book": true,
+                "closed": false,
+                "archived": false,
+                "neg_risk": false,
+                "minimum_tick_size": 0.01,
+                "minimum_order_size": 5.0,
+                "tokens": [
+                    { "token_id": TEST_TOKEN_ID, "outcome": "Up" }
+                ]
+            })
+            .to_string(),
+        ),
+        ("GET", "/balance-allowance") => {
+            let bal = if query.contains("COLLATERAL") {
+                st.collateral_balance_atoms
+            } else {
+                st.conditional_balance_atoms
+            };
+            (200, json!({ "balance": bal.to_string() }).to_string())
+        }
+        ("GET", "/data/orders") => {
+            let data: Vec<Value> = st.open_orders.values().cloned().collect();
+            (
+                200,
+                json!({ "data": data, "next_cursor": "LTE=" }).to_string(),
+            )
+        }
+        ("GET", p) if p.starts_with("/data/order/") => {
+            let id = p.trim_start_matches("/data/order/");
+            let status = st
+                .order_statuses
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| "CANCELED".to_owned());
+            (
+                200,
+                json!({
+                    "id": id,
+                    "status": status,
+                    "market": TEST_CONDITION_ID,
+                    "asset_id": TEST_TOKEN_ID,
+                    "side": "BUY",
+                    "original_size": "10",
+                    "size_matched": "0",
+                    "price": "0.50"
+                })
+                .to_string(),
+            )
+        }
+        ("GET", "/data/trades") => (
+            200,
+            json!({ "data": st.trades, "next_cursor": "LTE=" }).to_string(),
+        ),
+        ("POST", "/order") => {
+            if let Some((code, msg)) = st.reject_post_order_with.take() {
+                return (code, json!({ "errorMsg": msg }).to_string());
+            }
+            st.next_order_seq += 1;
+            let oid = format!("0xorder{:04}", st.next_order_seq);
+            let status = if st.unmatched_next_order {
+                st.unmatched_next_order = false;
+                "unmatched"
+            } else {
+                st.open_orders.insert(
+                    oid.clone(),
+                    json!({
+                        "id": oid,
+                        "status": "LIVE",
+                        "market": TEST_CONDITION_ID,
+                        "asset_id": TEST_TOKEN_ID,
+                        "side": "BUY",
+                        "original_size": "10",
+                        "size_matched": "0",
+                        "price": "0.50"
+                    }),
+                );
+                st.order_statuses.insert(oid.clone(), "LIVE".to_owned());
+                "live"
+            };
+            (
+                200,
+                json!({
+                    "success": true,
+                    "orderID": oid,
+                    "status": status,
+                    "makingAmount": "",
+                    "takingAmount": "",
+                    "transactionsHashes": [],
+                    "tradeIDs": []
+                })
+                .to_string(),
+            )
+        }
+        ("DELETE", "/order") => {
+            let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let oid = parsed["orderID"].as_str().unwrap_or("").to_owned();
+            if st.open_orders.remove(&oid).is_some() {
+                st.order_statuses.insert(oid.clone(), "CANCELED".to_owned());
+                (
+                    200,
+                    json!({ "canceled": [oid], "not_canceled": {} }).to_string(),
+                )
+            } else {
+                (
+                    200,
+                    json!({
+                        "canceled": [],
+                        "not_canceled": { oid: "order already canceled" }
+                    })
+                    .to_string(),
+                )
+            }
+        }
+        ("DELETE", "/cancel-market-orders") => {
+            st.cancel_market_orders_calls += 1;
+            let mut canceled = Vec::new();
+            let own_ids: Vec<String> = st
+                .open_orders
+                .iter()
+                .filter(|(_, v)| v["asset_id"].as_str() == Some(TEST_TOKEN_ID))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for id in own_ids {
+                st.open_orders.remove(&id);
+                st.order_statuses.insert(id.clone(), "CANCELED".to_owned());
+                canceled.push(id);
+            }
+            (
+                200,
+                json!({ "canceled": canceled, "not_canceled": {} }).to_string(),
+            )
+        }
+        _ => (404, json!({ "error": format!("unhandled {method} {path}") }).to_string()),
+    }
+}
+
+fn wait_for_events(venue: &mut crate::WorkerVenue, min_count: usize) -> Vec<OrderEvent> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    while events.len() < min_count && Instant::now() < deadline {
+        events.extend(venue.poll());
+        if events.len() < min_count {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    events
+}
+
+fn submit_req(
+    id: &str,
+    side: Side,
+    price: f64,
+    qty: f64,
+    order_type: OrderType,
+    post_only: bool,
+) -> SubmitOrderRequest {
+    let time_in_force = match order_type {
+        OrderType::Limit => TimeInForce::Gtc,
+        OrderType::Ioc => TimeInForce::Ioc,
+    };
+    SubmitOrderRequest {
+        internal_order_id: InternalOrderId::from(id),
+        actor_id: ActorId::from("Quoter:test"),
+        instrument: InstrumentId::from(TEST_INSTRUMENT),
+        side,
+        price,
+        quantity: qty,
+        order_type,
+        time_in_force,
+        post_only,
+        reference_price: None,
+        timestamp: 1_000,
+    }
+}
+
+fn cancel_req(
+    id: &str,
+    venue_order_id: Option<monte_core::VenueOrderId>,
+    side: Side,
+    timestamp: u64,
+) -> CancelOrderRequest {
+    CancelOrderRequest {
+        internal_order_id: InternalOrderId::from(id),
+        venue_order_id,
+        actor_id: ActorId::from("Quoter:test"),
+        instrument: InstrumentId::from(TEST_INSTRUMENT),
+        side,
+        timestamp,
+    }
+}
+
+#[test]
+fn submits_fills_deduplicates_and_cancels_orders() {
+    let mut initial = FakeClobState::default();
+    initial.conditional_balance_atoms = 10_000_000;
+    // Seed a stale resting order on our token so startup cancels it.
+    initial.open_orders.insert(
+        "0xstale".to_owned(),
+        json!({
+            "id": "0xstale",
+            "status": "LIVE",
+            "market": TEST_CONDITION_ID,
+            "asset_id": TEST_TOKEN_ID
+        }),
+    );
+    let server = FakeClobServer::start(initial);
+    let (mut venue, info) =
+        connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
+            .unwrap();
+    assert_eq!(info.definition.token_id, TEST_TOKEN_ID);
+    assert_eq!(server.state.lock().unwrap().cancel_market_orders_calls, 1);
+
+    // Submit a resting GTC buy.
+    venue
+        .submit(submit_req("ord-1", Side::Buy, 0.50, 10.0, OrderType::Limit, true))
+        .unwrap();
+    let events = wait_for_events(&mut venue, 1);
+    let venue_id = match &events[0] {
+        OrderEvent::Accepted {
+            internal_order_id,
+            venue_order_id,
+            ..
+        } => {
+            assert_eq!(internal_order_id.as_str(), "ord-1");
+            venue_order_id.clone()
+        }
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+
+    // Push a MATCHED maker fill on User WS, then a duplicate CONFIRMED for the same trade.
+    let trade_msg = |status: &str| {
+        json!({
+            "event_type": "trade",
+            "id": "trade-1",
+            "market": TEST_CONDITION_ID,
+            "asset_id": TEST_TOKEN_ID,
+            "side": "SELL",
+            "size": "4",
+            "price": "0.50",
+            "status": status,
+            "match_time_micro": "1796977861000000",
+            "maker_orders": [{
+                "order_id": venue_id.as_str(),
+                "asset_id": TEST_TOKEN_ID,
+                "matched_amount": "4",
+                "price": "0.50"
+            }]
+        })
+        .to_string()
+    };
+    server.ws_tx.send(trade_msg("MATCHED")).unwrap();
+    server.ws_tx.send(trade_msg("CONFIRMED")).unwrap();
+
+    let fill_events = wait_for_events(&mut venue, 1);
+    assert_eq!(fill_events.len(), 1);
+    match &fill_events[0] {
+        OrderEvent::Filled {
+            internal_order_id,
+            liquidity,
+            price,
+            quantity,
+            fee_quote,
+            left_book,
+            ..
+        } => {
+            assert_eq!(internal_order_id.as_str(), "ord-1");
+            assert_eq!(*liquidity, FillLiquidity::Passive);
+            assert_eq!(*price, 0.50);
+            assert_eq!(*quantity, 4.0);
+            assert_eq!(*fee_quote, 0.0);
+            assert!(!left_book);
+        }
+        other => panic!("expected Filled, got {other:?}"),
+    }
+
+    // Cancel the remaining resting quantity.
+    venue
+        .cancel(cancel_req("ord-1", Some(venue_id), Side::Buy, 2_000))
+        .unwrap();
+    let cancel_events = wait_for_events(&mut venue, 1);
+    assert!(matches!(
+        &cancel_events[0],
+        OrderEvent::CancelAccepted { internal_order_id, .. } if internal_order_id.as_str() == "ord-1"
+    ));
+}
+
+#[test]
+fn startup_refuses_foreign_market_resting_orders() {
+    let mut initial = FakeClobState::default();
+    initial.open_orders.insert(
+        "0xforeign".to_owned(),
+        json!({
+            "id": "0xforeign",
+            "status": "LIVE",
+            "market": "0x0000000000000000000000000000000000000000000000000000000000000099",
+            "asset_id": "999999999"
+        }),
+    );
+    let server = FakeClobServer::start(initial);
+    let err = connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
+        .err()
+        .expect("expected startup to fail on foreign market order");
+    assert!(
+        err.to_string().contains("another market"),
+        "expected foreign market error, got: {err}"
+    );
+}
+
+#[test]
+fn cancel_all_cancels_multiple_resting_orders() {
+    let server = FakeClobServer::start(FakeClobState::default());
+    let (mut venue, _) =
+        connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
+            .unwrap();
+
+    venue
+        .submit(submit_req("a", Side::Buy, 0.45, 5.0, OrderType::Limit, false))
+        .unwrap();
+    venue
+        .submit(submit_req("b", Side::Sell, 0.55, 5.0, OrderType::Limit, false))
+        .unwrap();
+    let accepted = wait_for_events(&mut venue, 2);
+    assert_eq!(accepted.len(), 2);
+
+    venue
+        .cancel_all(vec![
+            cancel_req("a", None, Side::Buy, 3_000),
+            cancel_req("b", None, Side::Sell, 3_000),
+        ])
+        .unwrap();
+    let canceled = wait_for_events(&mut venue, 2);
+    assert_eq!(canceled.len(), 2);
+    assert!(canceled.iter().all(|e| matches!(e, OrderEvent::CancelAccepted { .. })));
+}
+
+#[test]
+fn reconnects_and_reconciles_missed_fill_and_canceled_order() {
+    let mut initial = FakeClobState::default();
+    initial.conditional_balance_atoms = 10_000_000;
+    let server = FakeClobServer::start(initial);
+    let limits = RecoveryLimits {
+        reconnect: Duration::from_secs(5),
+        settle: Duration::from_secs(5),
+        poll: Duration::from_millis(50),
+    };
+    let (mut venue, _) = connect_polymarket_live_venue_with_limits(server.config(), limits).unwrap();
+
+    venue
+        .submit(submit_req("r1", Side::Buy, 0.50, 10.0, OrderType::Limit, false))
+        .unwrap();
+    let evs = wait_for_events(&mut venue, 1);
+    let venue_id = match &evs[0] {
+        OrderEvent::Accepted { venue_order_id, .. } => venue_order_id.as_str().to_owned(),
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+
+    // Simulate a fill + cancel happening while the User WS is dropped.
+    {
+        let mut st = server.state.lock().unwrap();
+        st.trades.push(json!({
+            "id": "missed-trade-1",
+            "taker_order_id": "",
+            "market": TEST_CONDITION_ID,
+            "asset_id": TEST_TOKEN_ID,
+            "side": "SELL",
+            "size": "5",
+            "price": "0.50",
+            "status": "CONFIRMED",
+            "match_time_micro": "1796977865000000",
+            "maker_orders": [{
+                "order_id": venue_id,
+                "asset_id": TEST_TOKEN_ID,
+                "matched_amount": "5",
+                "price": "0.50"
+            }]
+        }));
+        st.order_statuses.insert(venue_id.clone(), "CANCELED".to_owned());
+        st.open_orders.remove(&venue_id);
+        // Balance increased from 10 to 15 shares due to the 5-share buy fill.
+        st.conditional_balance_atoms = 15_000_000;
+    }
+    let _ = server.drop_ws_tx.send(());
+
+    let recovered = wait_for_events(&mut venue, 2);
+    assert!(
+        recovered.iter().any(|e| matches!(e, OrderEvent::Filled { quantity, .. } if (*quantity - 5.0).abs() < 1e-9)),
+        "expected reconciled fill, got {recovered:?}"
+    );
+    assert!(
+        recovered.iter().any(|e| matches!(e, OrderEvent::Expired { .. })),
+        "expected reconciled Expired for unsolicited cancel, got {recovered:?}"
+    );
+    assert!(venue.check_health().is_ok());
+    assert!(server.state.lock().unwrap().ws_connections >= 2);
+}
+
+#[test]
+fn every_request_is_timed_sent_or_not() {
+    let server = FakeClobServer::start(FakeClobState::default());
+    let (mut venue, _) =
+        connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
+            .unwrap();
+
+    // 1. Local check rejection (off-tick price) -> timed with default (not sent).
+    venue
+        .submit(submit_req("bad-tick", Side::Buy, 0.505, 10.0, OrderType::Limit, false))
+        .unwrap();
+    // 2. Venue HTTP 400 rejection (post-only cross) -> timed with send_start & send_done.
+    server.state.lock().unwrap().reject_post_order_with =
+        Some((400, "invalid post-only order: crosses book".to_owned()));
+    venue
+        .submit(submit_req("cross-po", Side::Buy, 0.50, 10.0, OrderType::Limit, true))
+        .unwrap();
+    // 3. Valid order -> timed with send_start & send_done.
+    venue
+        .submit(submit_req("good-1", Side::Buy, 0.50, 10.0, OrderType::Limit, false))
+        .unwrap();
+
+    let events = wait_for_events(&mut venue, 3);
+    assert_eq!(events.len(), 3);
+    assert!(matches!(&events[0], OrderEvent::Rejected { reason: RejectReason::InvalidPrice(_), .. }));
+    assert!(matches!(&events[1], OrderEvent::Rejected { reason: RejectReason::PostOnlyWouldCross(_), .. }));
+    assert!(matches!(&events[2], OrderEvent::Accepted { .. }));
+
+    let timed = venue.poll_action_lifecycle_timestamps();
+    assert_eq!(timed.len(), 3, "every request must be timed, sent or not");
+    assert_eq!(timed[0].internal_order_id.as_str(), "bad-tick");
+    assert!(timed[0].timing.send_start_ts.is_none());
+    assert_eq!(timed[1].internal_order_id.as_str(), "cross-po");
+    assert!(timed[1].timing.send_start_ts.is_some());
+    assert!(timed[1].timing.send_done_ts.is_some());
+    assert_eq!(timed[2].internal_order_id.as_str(), "good-1");
+    assert!(timed[2].timing.send_start_ts.is_some());
+    assert!(timed[2].timing.send_done_ts.is_some());
+
+    // 4. Cancel + CancelAll are also timed.
+    let venue_id = match &events[2] {
+        OrderEvent::Accepted { venue_order_id, .. } => Some(venue_order_id.clone()),
+        _ => None,
+    };
+    venue
+        .cancel(cancel_req("good-1", venue_id, Side::Buy, 4_000))
+        .unwrap();
+    let cancel_ev = wait_for_events(&mut venue, 1);
+    assert!(matches!(&cancel_ev[0], OrderEvent::CancelAccepted { .. }));
+    let cancel_timed = venue.poll_action_lifecycle_timestamps();
+    assert_eq!(cancel_timed.len(), 1);
+    assert!(cancel_timed[0].timing.send_start_ts.is_some());
+    assert!(cancel_timed[0].timing.send_done_ts.is_some());
+
+    venue
+        .submit(submit_req("good-2", Side::Buy, 0.50, 10.0, OrderType::Limit, false))
+        .unwrap();
+    let _ = wait_for_events(&mut venue, 1);
+    let _ = venue.poll_action_lifecycle_timestamps();
+    venue
+        .cancel_all(vec![cancel_req("good-2", None, Side::Buy, 5_000)])
+        .unwrap();
+    let ca_ev = wait_for_events(&mut venue, 1);
+    assert!(matches!(&ca_ev[0], OrderEvent::CancelAccepted { .. }));
+    let ca_timed = venue.poll_action_lifecycle_timestamps();
+    assert_eq!(ca_timed.len(), 1);
+    assert!(ca_timed[0].timing.send_start_ts.is_some());
+    assert!(ca_timed[0].timing.send_done_ts.is_some());
+}
+
+#[test]
+fn graceful_shutdown_cancels_resting_orders_on_drop() {
+    let server = FakeClobServer::start(FakeClobState::default());
+    let (mut venue, _) =
+        connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
+            .unwrap();
+
+    venue
+        .submit(submit_req("shut-1", Side::Buy, 0.45, 5.0, OrderType::Limit, false))
+        .unwrap();
+    let evs = wait_for_events(&mut venue, 1);
+    assert!(matches!(&evs[0], OrderEvent::Accepted { .. }));
+    assert_eq!(server.state.lock().unwrap().open_orders.len(), 1);
+
+    // Dropping the venue triggers SessionEnd::Shutdown -> DELETE /cancel-market-orders.
+    drop(venue);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let st = server.state.lock().unwrap();
+        if st.cancel_market_orders_calls >= 1 && st.open_orders.is_empty() {
+            return;
+        }
+        drop(st);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let st = server.state.lock().unwrap();
+    panic!(
+        "expected graceful shutdown to cancel resting order (calls={}, open={})",
+        st.cancel_market_orders_calls,
+        st.open_orders.len()
+    );
+}
+
+#[test]
+fn unmatched_ioc_emits_accepted_and_expired_and_local_rejects_work() {
+    let mut initial = FakeClobState::default();
+    initial.unmatched_next_order = true;
+    let server = FakeClobServer::start(initial);
+    let (mut venue, _) =
+        connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
+            .unwrap();
+
+    // 1. Unmatched IOC -> Accepted + Expired.
+    venue
+        .submit(submit_req("ioc-unmatched", Side::Buy, 0.50, 5.0, OrderType::Ioc, false))
+        .unwrap();
+    let evs = wait_for_events(&mut venue, 2);
+    assert!(matches!(&evs[0], OrderEvent::Accepted { .. }));
+    assert!(matches!(&evs[1], OrderEvent::Expired { .. }));
+
+    // 2. post_only + IOC -> local InvalidOrder rejection.
+    venue
+        .submit(submit_req("ioc-po", Side::Buy, 0.50, 5.0, OrderType::Ioc, true))
+        .unwrap();
+    let evs2 = wait_for_events(&mut venue, 1);
+    assert!(matches!(
+        &evs2[0],
+        OrderEvent::Rejected {
+            reason: RejectReason::InvalidOrder(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn ambiguous_http_500_submit_triggers_recovery_and_emits_not_sent() {
+    let mut initial = FakeClobState::default();
+    initial.reject_post_order_with = Some((500, "internal server error".to_owned()));
+    let server = FakeClobServer::start(initial);
+    let limits = RecoveryLimits {
+        reconnect: Duration::from_secs(5),
+        settle: Duration::from_secs(5),
+        poll: Duration::from_millis(25),
+    };
+    let (mut venue, _) = connect_polymarket_live_venue_with_limits(server.config(), limits).unwrap();
+
+    venue
+        .submit(submit_req("ambig-1", Side::Buy, 0.50, 5.0, OrderType::Limit, false))
+        .unwrap();
+    let evs = wait_for_events(&mut venue, 1);
+    assert!(matches!(
+        &evs[0],
+        OrderEvent::Rejected {
+            internal_order_id,
+            reason: RejectReason::NotSent(_),
+            ..
+        } if internal_order_id.as_str() == "ambig-1"
+    ));
+    assert!(venue.check_health().is_ok());
+    let st = server.state.lock().unwrap();
+    assert!(st.ws_connections >= 2, "expected recovery reconnect");
+    assert!(
+        st.cancel_market_orders_calls >= 1,
+        "expected recovery cancel-market-orders sweep"
+    );
+}
+
+#[test]
+fn reconnect_balance_mismatch_stops_fatally_and_malformed_ws_triggers_fatal_sweep() {
+    // 1. Persistent balance mismatch on reconnect fails fatally after settle deadline.
+    let mut initial = FakeClobState::default();
+    initial.conditional_balance_atoms = 10_000_000;
+    let server = FakeClobServer::start(initial);
+    let limits = RecoveryLimits {
+        reconnect: Duration::from_secs(5),
+        settle: Duration::from_millis(120),
+        poll: Duration::from_millis(25),
+    };
+    let (mut venue, _) = connect_polymarket_live_venue_with_limits(server.config(), limits).unwrap();
+    server.state.lock().unwrap().conditional_balance_atoms = 99_000_000;
+    let _ = server.drop_ws_tx.send(());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut err = None;
+    while Instant::now() < deadline {
+        let _ = venue.poll();
+        if let Err(e) = venue.check_health() {
+            err = Some(e);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let err = err.expect("expected fatal balance mismatch error");
+    assert!(
+        err.to_string().contains("balance mismatch"),
+        "unexpected fatal error: {err}"
+    );
+
+    // 2. Malformed User WS trade frame triggers fatal stop + unconditional cancel-market-orders sweep.
+    let server2 = FakeClobServer::start(FakeClobState::default());
+    let (mut venue2, _) =
+        connect_polymarket_live_venue_with_limits(server2.config(), RecoveryLimits::default())
+            .unwrap();
+    let _ = server2
+        .ws_tx
+        .send(r#"{"event_type":"trade","id":12345}"#.to_owned());
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let mut err2 = None;
+    while Instant::now() < deadline2 {
+        let _ = venue2.poll();
+        if let Err(e) = venue2.check_health() {
+            err2 = Some(e);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let err2 = err2.expect("expected fatal decode error on malformed WS trade");
+    assert!(
+        err2.to_string().contains("decode trade event"),
+        "unexpected fatal error: {err2}"
+    );
+    assert!(
+        server2.state.lock().unwrap().cancel_market_orders_calls >= 1,
+        "expected unconditional fatal cancel-market-orders sweep even with 0 tracked orders"
+    );
+}

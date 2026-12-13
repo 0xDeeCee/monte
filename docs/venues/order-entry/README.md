@@ -23,6 +23,7 @@ How each venue's order entry behaves: how orders reach the venue, what it accept
 | [Coinbase](coinbase.md) | Off-chain | Spot | REST (CDP JWT) + `user` WS | No | No (`batch_cancel`) | None | [Yes](../market-data/coinbase.md) |
 | [Kraken](kraken.md) | Off-chain | Spot | Auth WS v2 + REST v0 | No | No (account-wide only) | None | [Yes](../market-data/kraken.md) |
 | [OKX](okx.md) | Off-chain | Spot, perpetual | Private WS v5 | In-place `batch-amend-orders` | No | `cancel-all-after` (30 s) | [Yes](../market-data/okx.md) |
+| [Polymarket](polymarket.md) | Polygon | Prediction market | EIP-712 REST + User WS | No | Yes (`cancel-market-orders`) | Optional (`/v1/heartbeats`, 5 s) | [Yes](../market-data/polymarket.md) |
 
 ## Comparison
 
@@ -45,6 +46,7 @@ How each venue's order entry behaves: how orders reach the venue, what it accept
 | [Coinbase](coinbase.md) | `coinbase-oe`, REST + `user` WS | CDP API key name + private key (no gas); portfolio spot balances | No | None (rejected at startup) | None |
 | [Kraken](kraken.md) | `kraken-oe`, Auth WS v2 + REST v0 | `KRAKEN_API_KEY` + base64 secret (no gas); spot balances | No | None (rejected at startup) | None |
 | [OKX](okx.md) | `okx-oe`, Private WS v5 | `OKX_API_KEY`, `OKX_API_SECRET`, `OKX_API_PASSPHRASE` (no gas); trading account | No | In-place `batch-amend-orders` (`cxlOnFail: false`); refused keeps parent | None |
+| [Polymarket](polymarket.md) | `polymarket-oe`, EIP-712 REST + User WS | EVM key (`STRATEGY_PRIVATE_KEY`) + `POLYMARKET_API_KEY`/`SECRET`/`PASSPHRASE` (no gas); outcome shares + USDC/pUSD | No | None (rejected at startup) | None |
 
 ### Fills, Lifecycle & Safety
 
@@ -65,5 +67,6 @@ How each venue's order entry behaves: how orders reach the venue, what it accept
 | [Coinbase](coinbase.md) | `user` channel (cumulative deltas) | Balance − `target_base_quantity` | Cancelled | Batched `batch_cancel` by order ID · 10 s | REST `batch_cancel` of open orders on product |
 | [Kraken](kraken.md) | `executions` channel (`trade`) | Config (`target_base_quantity`) | Cancelled | Cancel per order by `cl_ord_id` · 10 s | Socket `cancel_order` + REST `OpenOrders` sweep |
 | [OKX](okx.md) | `orders` channel | Account (perp) / balance − `target_base_quantity` (spot) | Cancelled (other inst stops startup) | Batched by `clOrdId` (chunks of 20) · 10 s | Socket `batch-cancel-orders` + REST sweep (`cancel-all-after` fallback) |
+| [Polymarket](polymarket.md) | User WS `trade` (`MATCHED`, deduped) + `/data/trades` | `CONDITIONAL` share balance − `target_base_quantity` | Cancelled (other asset stops startup) | One `DELETE /cancel-market-orders` · 10 s | REST `DELETE /cancel-market-orders` for `(condition_id, token_id)` |
 
 Every venue takes optional `max_order_quantity` and `max_order_quote_notional` order caps in `venue`. A strategy can trade several venues at once; see [Several Venues](../../operations/live-strategies.md#several-venues).

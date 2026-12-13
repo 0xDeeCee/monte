@@ -11,6 +11,7 @@ pub(crate) mod kuru;
 pub(crate) mod lighter;
 pub(crate) mod okx;
 pub(crate) mod perpl;
+pub(crate) mod polymarket;
 pub(crate) mod travix;
 
 pub use binance::{
@@ -37,5 +38,10 @@ pub use okx::{
 pub use perpl::{
     DEFAULT_PERPL_API_KEY_ENV, DEFAULT_PERPL_API_SECRET_ENV, PerplNetworkConfig, PerplOrderEntry,
     PerplVenueConfig,
+};
+pub use polymarket::{
+    DEFAULT_POLYMARKET_API_KEY_ENV, DEFAULT_POLYMARKET_API_PASSPHRASE_ENV,
+    DEFAULT_POLYMARKET_API_SECRET_ENV, PolymarketNetworkConfig, PolymarketSignatureTypeConfig,
+    PolymarketVenueConfig,
 };
 pub use travix::{TravixNetworkConfig, TravixVenueConfig};

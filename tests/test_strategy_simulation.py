@@ -2456,6 +2456,47 @@ class StrategySimulationTests(unittest.TestCase):
                     f"Extended simulation fixture mismatch in {name}",
                 )
 
+    def test_polymarket_btcupdown5m_up_simulation_matches_fixtures(self) -> None:
+        """POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172, a level venue with
+        incremental `price_change` deltas, post-match `book` snapshots, and a
+        50 ms book lead. A post-only cancel-then-submit Quoter over 30 s of
+        2026-12-11 live data produces 9 passive fills (34.924814 shares at
+        0 bps maker fee).
+        """
+        fixture = self.FIXTURES / "simulations" / "polymarket_btcupdown5m_up_2026-12-11"
+        spec = json.loads((fixture / "simulation.json").read_text(encoding="utf-8"))
+        with TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "strategy.json").write_text(
+                (fixture / "strategy.json").read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            spec["market_data_root"] = str(self.FIXTURES / "market_data")
+            spec["output"] = {
+                "actions_csv": str(tmp / "actions.csv"),
+                "responses_csv": str(tmp / "responses.csv"),
+                "fills_csv": str(tmp / "fills.csv"),
+                "states_csv": str(tmp / "states.csv"),
+            }
+            spec_path = tmp / "simulation.json"
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            result = run_strategy_simulation_binary(spec_path, self.REPO_ROOT)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            summary = json.loads(result.stdout)
+            stats = summary["instr_stats"][
+                "POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172"
+            ]
+            self.assertEqual(stats["num_fills"], 9)
+            self.assertAlmostEqual(stats["pass_volume"], 34.924814, places=6)
+            self.assertEqual(stats["aggr_volume"], 0.0)
+            self.assertEqual(stats["num_submit_rejects"], 0)
+            for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):
+                self.assertEqual(
+                    (tmp / name).read_text(encoding="utf-8"),
+                    (fixture / name).read_text(encoding="utf-8"),
+                    f"Polymarket simulation fixture mismatch in {name}",
+                )
+
     def test_lighter_account_type_standard_applies_zero_fees_and_cancel_speed_bump(self) -> None:
         fixture = self.FIXTURES / "simulations" / "lighter_btcusdcp_2026-10-26_023020_023120"
         spec = json.loads((fixture / "simulation.json").read_text(encoding="utf-8"))

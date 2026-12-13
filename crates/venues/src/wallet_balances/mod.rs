@@ -105,6 +105,8 @@ pub enum BalanceSource {
         instrument: String,
         private_key_hex: String,
     },
+    /// Polymarket CLOB account (authenticated via L2 HMAC-SHA256).
+    Polymarket(crate::polymarket::PolymarketBalanceParams),
 }
 
 /// Reads use a separate client and a bounded timeout.
@@ -137,7 +139,8 @@ impl BalanceReader {
             BalanceSource::Binance { .. } | BalanceSource::Bybit { .. } => {}
             BalanceSource::Extended(_)
             | BalanceSource::Coinbase { .. }
-            | BalanceSource::Travix { .. } => {
+            | BalanceSource::Travix { .. }
+            | BalanceSource::Polymarket(_) => {
                 if owner.trim().is_empty() {
                     return Err(EvmError::new("account identifier is empty"));
                 }
@@ -159,6 +162,9 @@ impl BalanceReader {
             }
             BalanceSource::Extended(params) => {
                 crate::extended::read_extended_wallet_balances(params).map_err(EvmError::new)
+            }
+            BalanceSource::Polymarket(params) => {
+                crate::polymarket::read_polymarket_wallet_balances(params).map_err(EvmError::new)
             }
             BalanceSource::HelloTrade { api_url, native_id } => {
                 hellotrade::read_hellotrade_balances(api_url, &self.owner, native_id)

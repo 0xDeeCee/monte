@@ -143,6 +143,23 @@ pub fn claim_extended_vault(l2_vault: u32) -> Result<(), RuntimeBuildError> {
     })
 }
 
+/// Claim Polymarket API key fingerprint `key_fp` for this process until it exits.
+pub fn claim_polymarket_key(key_fp: &str) -> Result<(), RuntimeBuildError> {
+    claim_api_key("Polymarket", "polymarket-key", key_fp)
+}
+
+/// Claim Polymarket funder account address for this process until it exits when
+/// it differs from the EOA signing key (Proxy, Gnosis Safe, or Deposit Wallet).
+pub fn claim_polymarket_account(account: &str) -> Result<(), RuntimeBuildError> {
+    let lower = account.trim().to_ascii_lowercase();
+    claim_named(&format!("polymarket-account-{lower}"), |holder| {
+        format!(
+            "Polymarket funder account {lower} is already trading under {holder}. Each strategy \
+             needs its own account; stop the other first."
+        )
+    })
+}
+
 fn claim_api_key(
     venue: &str,
     lock_prefix: &str,

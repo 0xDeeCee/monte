@@ -306,7 +306,8 @@ Name each activity by what it does, and qualify it with **replay** or
   - In code: `RuntimeBuildOptions.starting_positions`.
 - **Target base quantity**: the base balance a spot account holds when flat, set
   as `target_base_quantity` on a spot venue (`Kuru2`, `Crystal`, `Kraken`,
-  `Extended` spot, `Okx` spot, `Binance` spot, `Bybit` spot, or `Coinbase`) in
+  `Extended` spot, `Okx` spot, `Binance` spot, `Bybit` spot, `Coinbase`, or
+  `Polymarket`) in
   `runtime.json`. A live run starts at the account's base balance minus it.
 - **Global position**: positions in several instruments converted into an
   equivalent position by a global position projector, which states the

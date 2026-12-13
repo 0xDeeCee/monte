@@ -31,7 +31,7 @@ recorder.
 | [Kraken](kraken.md) | Off-chain | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/kraken.md) |
 | [KuCoin](kucoin.md) | Off-chain | Levels (diffs) | No local cleaning | Live-only | Signals only | No |
 | [OKX](okx.md) | Off-chain | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/okx.md) |
-| [Polymarket](polymarket.md) | Off-chain | Levels (diffs) | Book leads | Live-only | Signals only | No |
+| [Polymarket](polymarket.md) | Polygon | Levels (diffs) | Book leads | Live-only | Yes (Levels) | [Yes](../order-entry/polymarket.md) |
 | [Upbit](upbit.md) | Off-chain | Levels (images) | No local cleaning | Live-only | Signals only | No |
 | [NASDAQ](nasdaq.md) (via Databento) | Off-chain | Top of book, levels, order by order | No local cleaning | Yes (Databento) | Signals only | No |
 | [NYSE](nyse.md) (via Databento) | Off-chain | Levels, order by order | No local cleaning | Yes (Databento) | Signals only | No |

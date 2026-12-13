@@ -34,9 +34,9 @@ use std::collections::BTreeMap;
 ///   on receive time (and KuCoin is not yet a simulation venue).
 /// - **Lighter:** some trades' venue time is seconds before they arrive, not
 ///   when they matched.
-/// - **Polymarket:** market-data-only; book updates (`price_change` and
-///   post-trade `book`) lead `last_trade_price`, and multi-hour clock stability
-///   is deferred until simulation is enabled.
+/// - **Polymarket:** book updates (`price_change` and post-trade `book`) lead
+///   `last_trade_price` whose `timestamp` reflects its later publish time (~24 ms
+///   after match), so receive time is the common clock.
 /// - **On chain and HelloTrade:** replay carries no venue time.
 /// - **Pyth Pro:** a price feed, not a venue to trade on; its venue time is
 ///   when publishers last moved the price, which lags its tick time by the

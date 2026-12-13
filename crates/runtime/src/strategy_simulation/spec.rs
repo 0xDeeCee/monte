@@ -998,7 +998,6 @@ mod tests {
             "DB.EQUSM.SPY",
             "CDC.BTCUSD",
             "CDC.BTCUSDP",
-            "POLYMARKET.FED-JAN-2027_YES_01234567",
             "PYTH.METAL.XAUUSD",
         ] {
             let message = simulation_error(instrument);
@@ -1036,6 +1035,38 @@ mod tests {
         ] {
             assert!(simulation_spec(instrument).is_ok(), "{instrument}");
         }
+        // Polymarket has no single flat default fee, so simulation requires explicit fees_bps.
+        let pm = "POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172";
+        let dir = test_dir("polymarket-simulator-venue");
+        let strategy_path = dir.join("strategy.json");
+        let simulation_path = dir.join("simulation.json");
+        std::fs::write(&strategy_path, minimal_strategy_json()).unwrap();
+        std::fs::write(
+            &simulation_path,
+            format!(
+                r#"{{
+              "strategy_path": "strategy.json",
+              "market_data_root": "/data/market_data",
+              "instruments": ["KURU1.MONUSDC", "{pm}"],
+              "start_ns": 1,
+              "end_ns": 2,
+              "default_tick_size": 0.01,
+              "fees_bps": {{"{pm}": {{"maker": 0, "taker": 0}}}},
+              "simulators": [
+                {{"instrument": "KURU1.MONUSDC"}},
+                {{"instrument": "{pm}"}}
+              ],
+              "output": {{
+                "actions_csv": "actions.csv",
+                "responses_csv": "responses.csv"
+              }}
+            }}"#
+            ),
+        )
+        .unwrap();
+        let spec = SimulationSpec::from_path(&simulation_path);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(spec.is_ok(), "Polymarket simulator spec failed: {spec:?}");
     }
 
     #[test]

@@ -57,6 +57,8 @@ impl QueueModel {
             SourceExchange::Extended => levels(false, 5_000_000),
             SourceExchange::Coinbase => levels(false, COINBASE_BOOK_LEAD_NS),
             SourceExchange::Gate => levels(false, GATE_BOOK_LEAD_NS),
+            // Measured 2026-12-11 (123 & 376 trades): book leads 90–95% of trades (p50 21.6 ms, p90 39.5 ms).
+            SourceExchange::Polymarket => levels(false, 50_000_000),
             SourceExchange::Bitget
             | SourceExchange::Bybit
             | SourceExchange::Kraken
@@ -67,11 +69,10 @@ impl QueueModel {
                 crossing_spares_canceling: true,
             })),
             SourceExchange::Univ3 | SourceExchange::Univ4 => Some(Self::Clmm),
-            // CDC, KuCoin, Polymarket, Travix, and Upbit have no simulator queue
-            // model until their multi-hour level-queue measurements are established.
+            // CDC, KuCoin, Travix, and Upbit have no simulator queue model until
+            // their multi-hour level-queue measurements are established.
             SourceExchange::Cdc
             | SourceExchange::Kucoin
-            | SourceExchange::Polymarket
             | SourceExchange::Travix
             | SourceExchange::Upbit
             | SourceExchange::DatabentoMbo(_)

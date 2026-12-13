@@ -73,7 +73,7 @@ and process layout.
 | KuCoin | [✓](venues/market-data/kucoin.md) |  | Off-chain | Spot, perpetual | Levels |
 | Kraken | [✓](venues/market-data/kraken.md) | [✓](venues/order-entry/kraken.md) | Off-chain | Spot | Levels |
 | OKX | [✓](venues/market-data/okx.md) | [✓](venues/order-entry/okx.md) | Off-chain | Spot, perpetual | Levels |
-| Polymarket | [✓](venues/market-data/polymarket.md) |  | Off-chain | Prediction market | Levels |
+| Polymarket | [✓](venues/market-data/polymarket.md) | [✓](venues/order-entry/polymarket.md) | Polygon | Prediction market | Levels |
 | Upbit | [✓](venues/market-data/upbit.md) |  | Off-chain | Spot | Levels |
 | NASDAQ | [✓](venues/market-data/nasdaq.md) (Databento) |  | Off-chain | US equities | Top of book, levels, order by order |
 | NYSE | [✓](venues/market-data/nyse.md) (Databento) |  | Off-chain | US equities | Levels, order by order |

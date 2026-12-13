@@ -240,8 +240,11 @@ The other venues are refused:
   stability across its 100 ms full-book, 10 ms BBO, and public-trades streams.
 - **Travix:** `v1_orderbook` frames carry no venue timestamp, and Travix has no
   simulator queue model until live book-vs-trade ordering is measured.
-- **CDC, KuCoin, Polymarket, Upbit, and Databento:** market-data-only (no
-  simulator queue model).
+- **Polymarket:** book updates (`price_change` and post-trade `book`) lead
+  `last_trade_price`, whose `timestamp` reflects its later publish time (~24 ms
+  after match), so receive time is the common clock.
+- **CDC, KuCoin, Upbit, and Databento:** market-data-only (no simulator queue
+  model).
 
 Replay holds the whole run's packets for a simulator on venue time, as it
 does for a negative `fill_delta_vs_md_ms`. It loads them only through the

@@ -58,6 +58,7 @@ pub fn venue_starting_positions(
         | VenueConfig::Binance(_)
         | VenueConfig::Bybit(_)
         | VenueConfig::Coinbase(_)
+        | VenueConfig::Polymarket(_)
         | VenueConfig::Univ3(_)
         | VenueConfig::Univ4(_) => {
             AccountRead::BaseBalance(config.target_base_quantity().ok_or(
@@ -101,6 +102,9 @@ pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     }
     if let VenueConfig::Extended(venue) = config {
         return crate::extended::extended_account_label(venue);
+    }
+    if let VenueConfig::Polymarket(venue) = config {
+        return crate::polymarket::polymarket_account_address(venue, config.private_key_env());
     }
     if let VenueConfig::Lighter(venue) = config {
         strategy_key::from_env_named(config.private_key_env())?;

@@ -28,6 +28,7 @@ Each venue's book messages and book lead are set in
 | Kraken (spot) | Changes | Trades first | none |
 | Coinbase | Changes | Book usually first | 100 ms |
 | Gate (spot, perpetual) | Changes every 20 ms | Mixed; book leads in bursts | 200 ms |
+| Polymarket (prediction market) | Changes (`price_change`) + post-match `book` | Book first (90–95% of trades, p50 21.6 ms, p90 39.5 ms) | 50 ms |
 | Hyperliquid | Image of 20 levels a side | Book first | 5 ms |
 
 ## How trades were matched
@@ -182,6 +183,17 @@ Each venue's book messages and book lead are set in
   before that block's trades, for all 205 matched BTC trades.
 - **Depth.** 20 levels a side, in whole dollars on BTC.
 - **Book lead:** 5 ms.
+
+### Polymarket
+
+- **Book first.** Measured on two live 5-minute BTC Up/Down recordings on
+  2026-12-11 (123 trades on `btc-updown-5m-1796976900` Up and 376 trades on the
+  checked-in `POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172` recording): 90.2%
+  and 94.7% of trades had an exact passive level reduction on the book *before*
+  `last_trade_price` arrived (median `trade_rx - book_rx = 21.6 ms`, p90 =
+  `39.5 ms`; see [Handling Leading Trades](../../analysis/leading-trades.md#polymarket)).
+- **Depth.** Uncapped full book (`price_change` deltas + post-match `book` snapshots).
+- **Book lead:** 50 ms.
 
 ## Enabling another venue
 

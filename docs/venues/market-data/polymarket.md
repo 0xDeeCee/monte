@@ -9,7 +9,7 @@ Live-only level-book and trade feed for Polymarket CLOB prediction-market outcom
 | **Trades vs. book** | **Book leads** (`trades_lead_the_book == false`) — `last_trade_price` trails the matching book update by ~22 ms median |
 | **Clock** | Replay on `receivedTimestampNs`; millisecond venue `timestamp` in `timestampNs` (`venue_timestamp_ns` on replay; `supports_venue_time`: **no**) |
 | **Seeding & backfill** | Seeds from subscribe/post-match snapshots and 1-minute book images (live waits for a snapshot, ≤ 60 s); **live-only** (no backfill) |
-| **Simulation & trading** | Market-data-only (no order entry; `QueueModel` is `None`) |
+| **Simulation & trading** | Simulatable (`QueueModel::Levels`, 50 ms book lead) · [Polymarket Order Entry](../order-entry/polymarket.md) |
 | **Units** | Base units (outcome shares in `BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding `token_id` entries to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 

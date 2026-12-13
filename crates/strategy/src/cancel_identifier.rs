@@ -66,6 +66,7 @@ mod tests {
             "PERPL.MONAUSDP",
             "COINBASE.BTCUSD",
             "TRAVIX.MONUSDCP",
+            "POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172",
         ] {
             assert_eq!(
                 cancel_identifier_for_instrument(&InstrumentId::from(instrument)),

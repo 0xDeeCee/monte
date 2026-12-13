@@ -143,6 +143,23 @@ pub fn travix_order_rules(
     )
 }
 
+/// Polymarket: 0.01-share lot grid (`SHARE_LOT_UNITS = 100.0`) and `min_order_size`
+/// from the venue's live `/book` / `/markets` response, matching `recorded_size_rules`.
+pub fn polymarket_order_rules(
+    info: &monte_venues::polymarket::PolymarketMarketInfo,
+) -> OrderSizeRules {
+    let min_quantity = if info.min_order_size.is_finite() && info.min_order_size >= 0.0 {
+        info.min_order_size
+    } else {
+        0.0
+    };
+    OrderSizeRules {
+        size_units: Some(monte_venues::polymarket::units::SHARE_LOT_UNITS),
+        min_notional: 0.0,
+        min_quantity,
+    }
+}
+
 fn step_order_rules(
     step_field: &str,
     step_text: &str,
@@ -410,5 +427,32 @@ mod tests {
         assert_eq!(rules.size_units, Some(100_000.0));
         assert_eq!(rules.min_quantity, 0.0001);
         assert_eq!(rules.min_notional, 0.0);
+    }
+
+    #[test]
+    fn polymarket_rules_match_hundredth_share_step_and_min_order_size() {
+        let info = monte_venues::polymarket::PolymarketMarketInfo {
+            definition: monte_venues::polymarket::MarketDefinition {
+                schema_version: 1,
+                instrument: "POLYMARKET.TEST_YES_00000000".to_owned(),
+                token_id: "12345".to_owned(),
+                condition_id: "0x1".to_owned(),
+                kind: "prediction".to_owned(),
+                market_slug: "test".to_owned(),
+                outcome: "Yes".to_owned(),
+                quote: "USDC".to_owned(),
+                tick_size: "0.01".to_owned(),
+                min_order_size: "5".to_owned(),
+                neg_risk: false,
+            },
+            rounding: monte_venues::polymarket::units::TickRounding::from_tick_str("0.01").unwrap(),
+            min_order_size: 5.0,
+        };
+        let rules = polymarket_order_rules(&info);
+        assert_eq!(rules.size_units, Some(100.0));
+        assert_eq!(rules.min_quantity, 5.0);
+        assert_eq!(rules.min_notional, 0.0);
+        assert!(rules.meets_minimum(5.0, 0.50));
+        assert!(!rules.meets_minimum(4.99, 0.50));
     }
 }

@@ -22,6 +22,22 @@
 //! `false`). Every Polymarket book sizes directly in outcome shares (base
 //! units), so `POLYMARKET` is in `BASE_UNIT_VENUES`.
 
+pub mod live;
+pub mod orders;
+pub mod rest;
+pub mod signing;
+pub mod units;
+
+#[cfg(test)]
+mod order_entry_tests;
+
+pub use live::{
+    PolymarketBalanceParams, PolymarketLiveConfig, PolymarketNetwork,
+    connect_polymarket_live_venue, read_polymarket_wallet_balances,
+};
+pub use rest::PolymarketMarketInfo;
+pub use signing::{PolymarketApiCredentials, PolymarketSignatureType, PolymarketSigner};
+
 use crate::market_rest::{DistinctNames, get_json, parse_positive_decimal};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,6 +47,8 @@ use std::collections::BTreeMap;
 pub const VENUE: &str = "POLYMARKET";
 /// Production Polymarket CLOB REST API root.
 pub const DEFAULT_REST_URL: &str = "https://clob.polymarket.com";
+/// Production Polymarket CLOB authenticated User WebSocket endpoint.
+pub const DEFAULT_USER_WS_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/user";
 /// Bumped when [`MarketDefinition`] changes shape.
 pub const DEFINITION_SCHEMA_VERSION: u32 = 1;
 

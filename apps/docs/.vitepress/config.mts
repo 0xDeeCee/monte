@@ -434,6 +434,7 @@ const config = withMermaid({
               { text: "Coinbase", link: "/venues/order-entry/coinbase" },
               { text: "Kraken", link: "/venues/order-entry/kraken" },
               { text: "OKX", link: "/venues/order-entry/okx" },
+              { text: "Polymarket", link: "/venues/order-entry/polymarket" },
             ],
           },
         ],

@@ -113,6 +113,7 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
             ("extended/perp/events", extended_rules)
         }
         "EXTENDED" => ("extended/spot/events", extended_rules),
+        "POLYMARKET" => ("polymarket/events", polymarket_rules),
         _ => return Ok(None),
     };
     // Recordings name a market as its venue's archive does: `KURU1` is `KURU`.
@@ -262,6 +263,24 @@ fn extended_rules(definition: &Value) -> Result<RecordedSizeRules> {
         .transpose()?;
     Ok(RecordedSizeRules {
         size_units,
+        min_notional: None,
+        min_quantity,
+    })
+}
+
+/// Polymarket outcome shares size in 0.01-share lots (2 decimal places across
+/// every tick size in `ROUNDING_CONFIG`) and enforce `min_order_size` from the
+/// recorded market definition.
+fn polymarket_rules(definition: &Value) -> Result<RecordedSizeRules> {
+    let min_quantity = decimal_field(definition, "min_order_size")?
+        .map(|min| {
+            (min.is_finite() && min > 0.0)
+                .then_some(min)
+                .with_context(|| format!("min_order_size {min} is not a positive number"))
+        })
+        .transpose()?;
+    Ok(RecordedSizeRules {
+        size_units: Some(100.0),
         min_notional: None,
         min_quantity,
     })
@@ -832,5 +851,27 @@ mod tests {
                 min_quantity: Some(10.0),
             }
         );
+    }
+
+    #[test]
+    fn polymarket_rules_read_fixed_size_step_and_min_order_size() {
+        assert_eq!(
+            polymarket_rules(&json!({ "min_order_size": "5" })).unwrap(),
+            RecordedSizeRules {
+                size_units: Some(100.0),
+                min_notional: None,
+                min_quantity: Some(5.0),
+            }
+        );
+        assert_eq!(
+            polymarket_rules(&json!({})).unwrap(),
+            RecordedSizeRules {
+                size_units: Some(100.0),
+                min_notional: None,
+                min_quantity: None,
+            }
+        );
+        assert!(polymarket_rules(&json!({ "min_order_size": "0" })).is_err());
+        assert!(polymarket_rules(&json!({ "min_order_size": "-1" })).is_err());
     }
 }

@@ -111,6 +111,7 @@ impl WalletMonitor {
             VenueConfig::Bybit(v) => v.instrument.clone(),
             VenueConfig::Coinbase(v) => v.instrument.clone(),
             VenueConfig::Travix(v) => v.instrument.clone(),
+            VenueConfig::Polymarket(v) => v.instrument.clone(),
             VenueConfig::Univ3(v) => v.instrument.clone(),
             VenueConfig::Univ4(v) => v.instrument.clone(),
         };
@@ -413,6 +414,39 @@ pub(crate) fn balance_reader(
                 private_key_hex,
             }
         }
+        VenueConfig::Polymarket(v) => {
+            let token_id = v
+                .token_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or("Missing Polymarket token_id")?;
+            let outcome_label = v
+                .instrument
+                .as_ref()
+                .map(|i| i.as_str().to_owned())
+                .unwrap_or_else(|| "SHARES".to_owned());
+            let private_key_hex =
+                monte_venues::strategy_key::from_env_named(config.private_key_env())?;
+            let sig_type = crate::polymarket::polymarket_signature_type(v);
+            let network = crate::polymarket::polymarket_network(v);
+            let signer = monte_venues::polymarket::PolymarketSigner::new(
+                &private_key_hex,
+                v.funder_address.as_deref(),
+                sig_type,
+                network.chain_id(),
+            )?;
+            let credentials = crate::polymarket::polymarket_credentials(v)?;
+            BalanceSource::Polymarket(monte_venues::polymarket::PolymarketBalanceParams {
+                rest_url: network.default_rest_url().to_owned(),
+                token_id,
+                outcome_label,
+                signer_address: signer.signer_address(),
+                signature_type: sig_type,
+                credentials,
+            })
+        }
     };
     let rpc_url = if let BalanceSource::Clmm(clmm) = &source {
         Some(fees::rpc_url_for_chain_from_env(clmm.chain_id()).map_err(|e| e.to_string())?)
@@ -428,6 +462,7 @@ pub(crate) fn balance_reader(
             | BalanceSource::Bybit { .. }
             | BalanceSource::Coinbase { .. }
             | BalanceSource::Travix { .. }
+            | BalanceSource::Polymarket(_)
     ) {
         None
     } else {
