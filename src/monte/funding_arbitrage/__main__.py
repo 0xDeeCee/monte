@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from decimal import Decimal
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,9 @@ import time
 
 from .markets import HOUR, VENUES, decimal, markets_for, order_book
 from .observations import funding_alternative, read_observations
-from .strategy import BPS, Position, Settings, candidates, paper_tick, rank_assets, rolling_funding
+from .strategy import (
+    BPS, PaperRisk, Position, Settings, candidates, paper_closing_quote, paper_tick, rank_assets, rolling_funding,
+)
 from .terminal import render_observations, render_report
 
 
@@ -23,7 +26,7 @@ def collect(executor, func, items):
         key = futures[future]
         try:
             results[key] = future.result()
-        except (OSError, ValueError, TypeError, KeyError, ArithmeticError) as error:
+        except (OSError, HTTPException, ValueError, TypeError, KeyError, ArithmeticError) as error:
             errors[key] = str(error)
     return results, errors
 
@@ -101,7 +104,11 @@ def tick(executor, venues, settings, database):
         now = time.time()
         if position and position.opened_at is None:
             restore_funding_history(database, position, now - settings.funding_window_hours * HOUR)
-        position, events = paper_tick(position, markets, books, pairs, settings, now, allow_entry=not errors)
+        position, events = paper_tick(
+            position, markets, books, pairs, settings, now, allow_entry=not errors, record_entry_rejections=True,
+        )
+        if row is None and errors:
+            events.append({"type": "paper_entry_scan_blocked", "reason": "venue_feed_error", "venue_errors": errors})
         if row is not None and position is not None and not errors:
             observation = funding_alternative(position, markets, books, pairs, now)
             if observation is not None:
@@ -112,8 +119,17 @@ def tick(executor, venues, settings, database):
             database.execute("DELETE FROM position WHERE id = 1")
         database.executemany("INSERT INTO events (timestamp, data) VALUES (?, ?)",
                              [(now, encode(event)) for event in events])
+    risk_status = None
+    if position and position.risk != PaperRisk():
+        quote = paper_closing_quote(position, markets, books, now)
+        risk_status = {
+            "initial_margin_usd": position.initial_margin,
+            "estimated_close_pnl_usd": quote.net_pnl if quote and quote.full_depth else None,
+            "return_on_margin_pct": quote.net_pnl * 100 / position.initial_margin if quote and quote.full_depth else None,
+        }
     report.update(
         paper_events=events,
+        paper_risk=risk_status,
         paper_position=asdict(position) if position else None,
         book_errors={f"{venue}:{market_id}": error for (venue, market_id), error in book_errors.items()},
         funding_window_hours=settings.funding_window_hours,
@@ -141,6 +157,12 @@ def main(argv=None):
         "--venue", action="append", choices=VENUES, help="Select at least two venues. Default is all three."
     )
     parser.add_argument("--notional", type=cli_decimal, metavar="USD", help="Maximum notional per paper leg.")
+    parser.add_argument("--leverage", type=cli_decimal, default=Decimal(1),
+                        help="Paper leverage applied to new positions. Notional remains the per-leg exposure cap.")
+    parser.add_argument("--stop-loss-pct", type=cli_decimal,
+                        help="Close both legs at this combined loss percentage of initial margin.")
+    parser.add_argument("--take-profit-pct", type=cli_decimal,
+                        help="Close both legs at this combined profit percentage of initial margin.")
     parser.add_argument("--poll-seconds", type=int, default=45)
     parser.add_argument("--min-hourly-bps", type=cli_decimal, default=Decimal("0.1"))
     parser.add_argument("--exit-hourly-bps", type=cli_decimal, default=Decimal(0))
@@ -173,8 +195,13 @@ def main(argv=None):
     if (args.poll_seconds < 10 or args.expected_hold_hours <= 0 or args.min_funding_events < 1
             or args.funding_window_hours < 1 or args.min_hourly_bps < 0 or args.exit_hourly_bps > args.min_hourly_bps):
         parser.error("invalid polling, funding threshold, or holding settings")
+    risk = PaperRisk(args.leverage, args.stop_loss_pct, args.take_profit_pct)
+    if args.leverage < 1 or any(pct is not None and pct <= 0 for pct in (args.stop_loss_pct, args.take_profit_pct)):
+        parser.error("leverage must be at least 1 and exit percentages must be positive")
+    if risk != PaperRisk() and not args.paper:
+        parser.error("leverage and combined P&L exits require --paper")
     settings = Settings(args.notional or Decimal(0), args.min_hourly_bps, args.exit_hourly_bps,
-                        args.expected_hold_hours, args.min_funding_events, args.funding_window_hours)
+                        args.expected_hold_hours, args.min_funding_events, args.funding_window_hours, risk)
     database = None
     refresh_screen = (
         not args.json and not args.once and sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"

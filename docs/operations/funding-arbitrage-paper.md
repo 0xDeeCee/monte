@@ -76,6 +76,41 @@ can explicitly select a two-venue universe with repeated `--venue` options.
 In scan mode, `funding_candidates` ranks spreads before checking live order
 books. Paper mode also checks the books and reports simulated executions.
 
+## Leveraged paper exits
+
+Use a separate SQLite file for a leveraged trial. This example caps each
+leg at $1,000 notional, or $100 modeled initial margin at 10× leverage.
+
+```sh
+PYTHONPATH=src python3 -m monte.funding_arbitrage \
+  --paper funding-paper-leverage-test.sqlite --notional 1000 --leverage 10 \
+  --stop-loss-pct 2 --take-profit-pct 2
+```
+
+The thresholds are percentages of the sum of both legs' initial margin.
+The bot estimates combined close P&L from the long's bid, the short's ask,
+recorded funding, and estimated entry and exit fees. These exits can trigger
+during the funding warm-up. A triggered stop stays pending across restarts
+until both legs have enough quoted depth. Take-profit requires both legs to
+be fillable while the target is met. The simulator records both reduce-only
+limit fills together in the same transaction.
+
+The leverage and thresholds are saved when a new hedge opens. Leverage is
+modeled through initial margin and return on margin. This test omits venue
+liquidation and simulates paired fills from the quoted book.
+
+## Reviewing skipped entries
+
+The paper database records a `paper_entry_rejected` event for each candidate
+the bot evaluates and skips. Each record includes the failed check, both
+markets, the quoted funding spread, the per-leg cap, both books when available,
+and the values used in the check. A feed failure that prevents entry scanning
+is recorded as `paper_entry_scan_blocked`. This records new scans as they happen.
+
+```sh
+sqlite3 -readonly funding-paper.sqlite "SELECT datetime(timestamp,'unixepoch','localtime'), data FROM events WHERE json_extract(data,'$.type') IN ('paper_entry_rejected','paper_entry_scan_blocked') ORDER BY id DESC LIMIT 10;"
+```
+
 ## Reviewing higher-funding alternatives
 
 While a paper hedge is open, each complete poll records the strongest quoted

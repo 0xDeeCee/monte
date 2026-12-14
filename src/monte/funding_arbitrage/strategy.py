@@ -110,6 +110,20 @@ class Leg:
         return event
 
 
+@dataclass(frozen=True)
+class PaperRisk:
+    leverage: Decimal = Decimal(1)
+    stop_loss_pct: Decimal | None = None
+    take_profit_pct: Decimal | None = None
+
+    def exit_reason(self, return_pct):
+        if self.stop_loss_pct is not None and return_pct <= -self.stop_loss_pct:
+            return "stop_loss"
+        if self.take_profit_pct is not None and return_pct >= self.take_profit_pct:
+            return "take_profit"
+        return None
+
+
 @dataclass
 class Position:
     asset: str
@@ -118,6 +132,8 @@ class Position:
     short: Leg
     entry_fees: Decimal
     opened_at: float | None = None
+    risk: PaperRisk = PaperRisk()
+    pending_exit: str | None = None
 
     @classmethod
     def from_dict(cls, data):
@@ -130,12 +146,18 @@ class Position:
             }
             return Leg(**fields)
 
+        risk = PaperRisk(**{key: decimal(value) if value is not None else None
+                            for key, value in data.get("risk", {}).items()})
         return cls(data["asset"], decimal(data["quantity"]), leg(data["long"]), leg(data["short"]),
-                   decimal(data["entry_fees"]), data.get("opened_at"))
+                   decimal(data["entry_fees"]), data.get("opened_at"), risk, data.get("pending_exit"))
 
     @property
     def entry_notional(self):
         return self.quantity * (self.long.entry_price + self.short.entry_price) / 2
+
+    @property
+    def initial_margin(self):
+        return self.entry_notional * 2 / self.risk.leverage
 
 
 @dataclass(frozen=True)
@@ -146,6 +168,7 @@ class Settings:
     expected_hold_hours: Decimal = Decimal(168)
     min_funding_events: int = 1
     funding_window_hours: int = 24
+    risk: PaperRisk = PaperRisk()
 
 
 def _spread_bps(price_a, price_b):
@@ -169,6 +192,36 @@ def _common_size_step(a, b):
 def _limit(market, side, price, quantity, closing=False):
     return LimitOrder(market.venue, market.market_id, side, price, quantity,
                       price * quantity * market.taker_bps / BPS, reduce_only=closing)
+
+
+@dataclass(frozen=True)
+class ClosingQuote:
+    orders: tuple[LimitOrder, LimitOrder]
+    price_pnl: Decimal
+    funding: Decimal
+    fees: Decimal
+    full_depth: bool
+
+    @property
+    def net_pnl(self):
+        return self.funding + self.price_pnl - self.fees
+
+
+def paper_closing_quote(position, markets, books, now):
+    long, short = markets.get(position.long.key), markets.get(position.short.key)
+    if long is None or short is None:
+        return None
+    quotes = _fresh_books(books, long, short, now)
+    if quotes is None:
+        return None
+    a, b = quotes
+    qty = position.quantity
+    sell = _limit(long, "sell", a.bid, qty, closing=True)
+    buy = _limit(short, "buy", b.ask, qty, closing=True)
+    price_pnl = qty * (sell.price - position.long.entry_price + position.short.entry_price - buy.price)
+    funding = position.long.funding_total + position.short.funding_total
+    fees = position.entry_fees + sell.fee + buy.fee
+    return ClosingQuote((sell, buy), price_pnl, funding, fees, qty <= min(a.bid_size, b.ask_size))
 
 
 def _hourly_carry(long, short, quantity):
@@ -195,52 +248,85 @@ def rolling_funding(position, markets, settings, now):
     return total
 
 
-def _entry(pair, books, settings, now):
+def _entry(pair, books, settings, now, *, rejections=None):
     long, short = pair.long, pair.short
-    if any(not 0 <= now - market.observed <= MAX_MARKET_AGE or market.settlement - now <= ENTRY_BUFFER
-           for market in (long, short)):
+
+    def reject(reason, **details):
+        if rejections is not None:
+            a, b = books.get(long.key), books.get(short.key)
+            rejections.append({
+                "type": "paper_entry_rejected", "asset": long.asset, "reason": reason,
+                "long_venue": long.venue, "long_market_id": long.market_id,
+                "short_venue": short.venue, "short_market_id": short.market_id,
+                "hourly_spread_bps": pair.spread_bps, "per_leg_notional_cap_usd": settings.notional,
+                "long_book": asdict(a) if a else None, "short_book": asdict(b) if b else None,
+                "details": details,
+            })
         return None
+
+    market_ages = [now - market.observed for market in (long, short)]
+    if any(not 0 <= age <= MAX_MARKET_AGE for age in market_ages):
+        return reject("stale_market_quote", long_age_s=market_ages[0], short_age_s=market_ages[1],
+                      max_age_s=MAX_MARKET_AGE)
+    if min(long.settlement, short.settlement) - now <= ENTRY_BUFFER:
+        return reject("funding_settlement_too_close", long_seconds_to_settlement=long.settlement - now,
+                      short_seconds_to_settlement=short.settlement - now, min_buffer_s=ENTRY_BUFFER)
     quotes = _fresh_books(books, long, short, now)
     if quotes is None:
-        return None
+        return reject("missing_or_stale_order_book", max_book_age_s=MAX_BOOK_AGE)
     a, b = quotes
-    if abs(_spread_bps(a.mid, b.mid)) > MAX_PRICE_GAP_BPS:
-        return None
-    if _spread_bps(a.ask, b.bid) > MAX_PRICE_GAP_BPS:
-        return None
+    midpoint_gap = abs(_spread_bps(a.mid, b.mid))
+    if midpoint_gap > MAX_PRICE_GAP_BPS:
+        return reject("midpoint_gap", gap_bps=midpoint_gap, max_gap_bps=MAX_PRICE_GAP_BPS)
+    executable_gap = _spread_bps(a.ask, b.bid)
+    if executable_gap > MAX_PRICE_GAP_BPS:
+        return reject("adverse_entry_gap", gap_bps=executable_gap, max_gap_bps=MAX_PRICE_GAP_BPS)
     step = _common_size_step(long.size_step, short.size_step)
     size_limit = min(settings.notional / max(a.ask, b.bid), a.ask_size, b.bid_size)
     qty = (size_limit / step).to_integral_value(rounding=ROUND_FLOOR) * step
     if (qty <= 0 or qty < max(long.min_size, short.min_size)
             or qty * a.ask < long.min_value or qty * b.bid < short.min_value):
-        return None
+        return reject("below_minimum_order_size", quantity=qty, common_size_step=step, raw_size_limit=size_limit,
+                      long_min_quantity=long.min_size, short_min_quantity=short.min_size,
+                      long_min_notional_usd=long.min_value, short_min_notional_usd=short.min_value,
+                      long_notional_usd=qty * a.ask, short_notional_usd=qty * b.bid)
     buy = _limit(long, "buy", a.ask, qty)
     sell = _limit(short, "sell", b.bid, qty)
     entry_fees = buy.fee + sell.fee
     exit_fees = _limit(long, "sell", a.bid, qty).fee + _limit(short, "buy", b.ask, qty).fee
     current_round_trip = qty * (a.ask - a.bid + b.ask - b.bid) + entry_fees + exit_fees
     hourly_cashflow = _hourly_carry(long, short, qty)
-    if hourly_cashflow * settings.expected_hold_hours <= current_round_trip:
-        return None
+    projected_funding = hourly_cashflow * settings.expected_hold_hours
+    if projected_funding <= current_round_trip:
+        return reject(
+            "funding_does_not_cover_costs", quantity=qty, projected_funding_usd=projected_funding,
+            round_trip_cost_usd=current_round_trip, expected_hold_hours=settings.expected_hold_hours,
+        )
     position = Position(
-        long.asset, qty, Leg(*long.key, buy.price), Leg(*short.key, sell.price), entry_fees, opened_at=now,
+        long.asset, qty, Leg(*long.key, buy.price), Leg(*short.key, sell.price), entry_fees, opened_at=now, risk=settings.risk,
     )
     position.long.update_funding(long, now, qty, -1)
     position.short.update_funding(short, now, qty, 1)
     return position, [buy, sell]
 
 
-def paper_tick(position, markets, books: dict[tuple[str, str], Book], pairs, settings, now, *, allow_entry):
+def paper_tick(
+    position, markets, books: dict[tuple[str, str], Book], pairs, settings, now, *,
+    allow_entry, record_entry_rejections=False,
+):
     """Advance one persisted position and return its new state and audit events."""
     if position is None:
+        events = []
         if allow_entry:
             for pair in pairs:
-                result = _entry(pair, books, settings, now)
+                result = _entry(pair, books, settings, now, rejections=events if record_entry_rejections else None)
                 if result is not None:
                     position, orders = result
-                    return position, [{"type": "paper_open", "asset": position.asset,
-                                       "hourly_spread_bps": pair.spread_bps, "orders": [asdict(o) for o in orders]}]
-        return None, []
+                    events.append({"type": "paper_open", "asset": position.asset,
+                                   "hourly_spread_bps": pair.spread_bps, "orders": [asdict(o) for o in orders],
+                                   "risk": asdict(position.risk), "initial_margin_usd": position.initial_margin})
+                    return position, events
+        return None, events
 
     long, short = markets.get(position.long.key), markets.get(position.short.key)
     qty = position.quantity
@@ -254,31 +340,39 @@ def paper_tick(position, markets, books: dict[tuple[str, str], Book], pairs, set
             events.append(event)
         leg.recent_funding = {timestamp: amount for timestamp, amount in leg.recent_funding.items()
                               if timestamp > cutoff}
-    if min(position.long.funding_events, position.short.funding_events) < settings.min_funding_events:
+    quote = paper_closing_quote(position, markets, books, now)
+    if quote is None:
         return position, events
+
+    net_return_pct = quote.net_pnl * 100 / position.initial_margin
+    if position.pending_exit is None:
+        reason = position.risk.exit_reason(net_return_pct)
+        if reason and (reason == "stop_loss" or quote.full_depth):
+            position.pending_exit = reason
+            events.append({"type": "paper_exit_trigger", "asset": position.asset,
+                           "reason": position.pending_exit, "estimated_net_pnl_usd": quote.net_pnl,
+                           "return_on_margin_pct": net_return_pct})
+    if not quote.full_depth:
+        return position, events
+
     funding_window = rolling_funding(position, markets, settings, now)
-    if funding_window is None:
-        return position, events
-    hourly_threshold = position.entry_notional * settings.exit_hourly_bps / BPS
-    if (funding_window > hourly_threshold * settings.funding_window_hours
-            or _hourly_carry(long, short, qty) > hourly_threshold):
-        return position, events
-    quotes = _fresh_books(books, long, short, now)
-    if quotes is None:
-        return position, events
-    a, b = quotes
-    if qty > min(a.bid_size, b.ask_size):
-        return position, events
-    sell = _limit(long, "sell", a.bid, qty, closing=True)
-    buy = _limit(short, "buy", b.ask, qty, closing=True)
-    basis_pnl = qty * (sell.price - position.long.entry_price + position.short.entry_price - buy.price)
-    funding = position.long.funding_total + position.short.funding_total
-    fees = position.entry_fees + sell.fee + buy.fee
+    if position.pending_exit is None:
+        if min(position.long.funding_events, position.short.funding_events) < settings.min_funding_events:
+            return position, events
+        if funding_window is None:
+            return position, events
+        hourly_threshold = position.entry_notional * settings.exit_hourly_bps / BPS
+        if (funding_window > hourly_threshold * settings.funding_window_hours
+                or _hourly_carry(long, short, qty) > hourly_threshold):
+            return position, events
+
     events.append({
-        "type": "paper_close", "asset": position.asset, "orders": [asdict(sell), asdict(buy)],
-        "estimated_funding_usd": funding, "funding_window_usd": funding_window,
-        "funding_window_hours": settings.funding_window_hours, "basis_pnl_usd": basis_pnl,
-        "fees_usd": fees, "estimated_net_pnl_usd": funding + basis_pnl - fees,
+        "type": "paper_close", "asset": position.asset, "orders": [asdict(order) for order in quote.orders],
+        "reason": position.pending_exit or "funding_convergence",
+        "estimated_funding_usd": quote.funding, "funding_window_usd": funding_window,
+        "funding_window_hours": settings.funding_window_hours, "basis_pnl_usd": quote.price_pnl,
+        "fees_usd": quote.fees, "estimated_net_pnl_usd": quote.net_pnl,
+        "initial_margin_usd": position.initial_margin, "return_on_margin_pct": net_return_pct,
         "missed_funding_events": position.long.missed_events + position.short.missed_events,
     })
     return None, events

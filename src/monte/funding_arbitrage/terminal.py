@@ -62,10 +62,22 @@ def render_report(report):
     lines.extend(("", "Open paper trades" + (f"  |  {position['asset']}" if position else "")))
     if position:
         lines.extend(_position_table(position))
+        if (risk_status := report.get("paper_risk")) is not None:
+            risk = position["risk"]
+            stop = risk["stop_loss_pct"]
+            take = risk["take_profit_pct"]
+            limits = " / ".join([f"stop −{stop}%" if stop is not None else "stop off",
+                                 f"take profit +{take}%" if take is not None else "take profit off"])
+            lines.append(f"Paper margin USD {risk_status['initial_margin_usd']:.2f}  |  {risk['leverage']}×  |  {limits}")
+            pnl = risk_status["estimated_close_pnl_usd"]
+            if pnl is not None:
+                lines.append(f"Combined close P&L USD {pnl:+.4f} ({risk_status['return_on_margin_pct']:+.2f}% of margin)")
+            if position["pending_exit"]:
+                lines.append("Stop triggered. Waiting for fresh quotes with enough depth on both legs.")
         hours = report["funding_window_hours"]
         funding = report["funding_window_usd"]
         if funding is None:
-            lines.append(f"Collecting a full {hours}h funding window before evaluating an exit.")
+            lines.append(f"Collecting a full {hours}h funding window before evaluating a funding-based exit.")
         else:
             lines.append(f"Last {hours}h modeled net funding USD {funding:+.4f}.")
         alternative = next((event for event in report["paper_events"] if event["type"] == EVENT_TYPE), None)
@@ -91,8 +103,9 @@ def render_report(report):
         if kind == "paper_open":
             lines.append(f"Opened {event['asset']} paper hedge.")
         elif kind == "paper_close":
+            reason = event.get("reason", "funding_convergence").replace("_", " ")
             lines.append(
-                f"Closed {event['asset']} paper hedge. "
+                f"Closed both legs of {event['asset']} paper hedge ({reason}). "
                 f"Estimated net P&L USD {event['estimated_net_pnl_usd']:+.4f}."
             )
         elif kind == "paper_funding":

@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from dataclasses import asdict, replace
 from decimal import Decimal as D
+from http.client import IncompleteRead
 from io import StringIO
 import json
 from tempfile import TemporaryDirectory
@@ -12,7 +13,7 @@ from unittest.mock import patch
 from monte.funding_arbitrage.__main__ import encode, init_state, main, restore_funding_history, tick
 from monte.funding_arbitrage.markets import HOUR, Book, Market, _lighter, _risex, order_book
 from monte.funding_arbitrage.observations import EVENT_TYPE, read_observations
-from monte.funding_arbitrage.strategy import Position, Settings, candidates, paper_tick, rank_assets
+from monte.funding_arbitrage.strategy import PaperRisk, Position, Settings, candidates, paper_tick, rank_assets
 from monte.funding_arbitrage.terminal import render_report
 
 
@@ -157,6 +158,49 @@ class FundingArbitrageTests(unittest.TestCase):
         self.assertEqual(event["funding_window_usd"], D("-0.48"))
         self.assertTrue(all(order["reduce_only"] for order in event["orders"]))
 
+    def test_leveraged_take_profit_closes_both_legs_before_funding_exit_window(self):
+        settings = replace(SETTINGS, risk=PaperRisk(D(10), D(2), D(2)))
+        position, _ = self.open(settings=settings)
+        self.assertEqual(position.initial_margin * 10, position.entry_notional * 2)
+        position.long.funding_total = D("0.15")
+        position.entry_fees = D("0.20")
+        books = {**self.books, self.long.key: book("100.50", "100.51")}
+        closed, events = paper_tick(position, self.markets, books, [], settings, NOW, allow_entry=True)
+        self.assertIsNone(closed)
+        self.assertEqual([event["type"] for event in events], ["paper_exit_trigger", "paper_close"])
+        event = events[-1]
+        self.assertEqual(event["reason"], "take_profit")
+        self.assertEqual(event["estimated_net_pnl_usd"], position.quantity * D("0.47") + D("0.15") - D("0.20"))
+        self.assertGreater(event["return_on_margin_pct"], D(2))
+        self.assertEqual([(o["side"], o["quantity"]) for o in event["orders"]],
+                         [("sell", position.quantity), ("buy", position.quantity)])
+        self.assertTrue(all(o["reduce_only"] and o["order_type"] == "limit" for o in event["orders"]))
+
+    def test_leveraged_stop_persists_and_does_not_close_a_single_leg(self):
+        settings = replace(SETTINGS, risk=PaperRisk(D(10), D(2), D(2)))
+        position, _ = self.open(settings=settings)
+        thin = {**self.books, self.long.key: book("99.50", "99.51", size="0.001")}
+        held, [event] = paper_tick(position, self.markets, thin, [], settings, NOW, allow_entry=True)
+        self.assertEqual(event["type"], "paper_exit_trigger")
+        self.assertEqual(held.pending_exit, "stop_loss")
+        held = Position.from_dict(json.loads(encode(asdict(held))))
+        closed, [event] = paper_tick(held, self.markets, self.books, [], SETTINGS, NOW, allow_entry=False)
+        self.assertIsNone(closed)
+        self.assertEqual((event["type"], event["reason"]), ("paper_close", "stop_loss"))
+        self.assertEqual(len(event["orders"]), 2)
+        self.assertEqual(event["initial_margin_usd"], position.initial_margin)
+
+    def test_unfillable_take_profit_does_not_turn_into_a_late_exit_at_a_loss(self):
+        settings = replace(SETTINGS, risk=PaperRisk(D(10), D(2), D(2)))
+        position, _ = self.open(settings=settings)
+        thin = {**self.books, self.long.key: book("100.50", "100.51", size="0.001")}
+        held, events = paper_tick(position, self.markets, thin, [], settings, NOW, allow_entry=True)
+        self.assertIsNone(held.pending_exit)
+        self.assertEqual(events, [])
+        held, events = paper_tick(held, self.markets, self.books, [], settings, NOW, allow_entry=True)
+        self.assertIsNotNone(held)
+        self.assertEqual(events, [])
+
     def test_does_not_credit_a_stale_quote_after_an_outage(self):
         position, _ = self.open()
         position.long.quote_time = 800
@@ -262,6 +306,47 @@ class FundingArbitrageTests(unittest.TestCase):
             self.assertIn("Recent quoted funding alternatives", output.getvalue())
             self.assertIn("ETH Hyperliquid/RISEx", output.getvalue())
             self.assertIn("-0.4000", output.getvalue())
+
+    def test_paper_poll_saves_rejected_books_before_fallback_entry(self):
+        ena_long = replace(self.long, asset="ENA", market_id="ena", rate=D("-0.001"))
+        ena_short = replace(self.short, asset="ENA", market_id="ena", rate=D("0.001"))
+        snapshots = {"hyperliquid": [self.long, ena_long], "risex": [self.short, ena_short]}
+        books = {**self.books, ena_long.key: book("100.99", "101.01"), ena_short.key: book()}
+
+        with ThreadPoolExecutor() as executor, (
+            patch("monte.funding_arbitrage.__main__.markets_for", side_effect=snapshots.__getitem__)
+        ), patch("monte.funding_arbitrage.__main__.order_book", side_effect=lambda market: books[market.key]), (
+            patch("monte.funding_arbitrage.__main__.time.time", return_value=NOW)
+        ):
+            db = init_state(":memory:")
+            try:
+                report = tick(executor, ("hyperliquid", "risex"), SETTINGS, db)
+                rows = [json.loads(data) for (data,) in db.execute("SELECT data FROM events ORDER BY id")]
+            finally:
+                db.close()
+
+        self.assertEqual(report["paper_position"]["asset"], "BTC")
+        skipped, opened = rows
+        self.assertEqual((skipped["asset"], skipped["reason"]), ("ENA", "midpoint_gap"))
+        self.assertEqual(skipped["long_book"]["ask"], "101.01")
+        self.assertGreater(D(skipped["details"]["gap_bps"]), D(skipped["details"]["max_gap_bps"]))
+        self.assertEqual(opened["type"], "paper_open")
+
+    def test_paper_poll_logs_incomplete_feed_response_without_opening(self):
+        with ThreadPoolExecutor() as executor, (
+            patch("monte.funding_arbitrage.__main__.markets_for", side_effect=IncompleteRead(b""))
+        ):
+            db = init_state(":memory:")
+            try:
+                report = tick(executor, ("hyperliquid", "risex"), SETTINGS, db)
+                stored = db.execute("SELECT data FROM events").fetchone()[0]
+            finally:
+                db.close()
+
+        self.assertIsNone(report["paper_position"])
+        event = json.loads(stored)
+        self.assertEqual(event["type"], "paper_entry_scan_blocked")
+        self.assertIn("IncompleteRead", event["venue_errors"]["risex"])
 
     def test_cli_defaults_to_terminal_table_and_preserves_json_mode(self):
         markets = {"hyperliquid": [self.long], "risex": [self.short], "lighter": []}

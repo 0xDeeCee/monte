@@ -3,29 +3,13 @@ from contextlib import closing
 import json
 import sqlite3
 
-from .strategy import BPS, MAX_BOOK_AGE, MAX_MARKET_AGE, Candidate
+from .strategy import MAX_MARKET_AGE, Candidate, paper_closing_quote
 
 EVENT_TYPE = "paper_funding_alternative"
 
 
 def _market_is_fresh(market, now):
     return market is not None and 0 <= now - market.observed <= MAX_MARKET_AGE and now < market.settlement
-
-
-def _estimated_close_pnl(position, current, books, now):
-    long_book = books.get(current.long.key)
-    short_book = books.get(current.short.key)
-    if any(book is None or not 0 <= now - book.observed <= MAX_BOOK_AGE for book in (long_book, short_book)):
-        return None
-    qty = position.quantity
-    if (qty > min(long_book.bid_size, short_book.ask_size)
-            or position.long.missed_events or position.short.missed_events):
-        return None
-    long_price, short_price = long_book.bid, short_book.ask
-    funding = position.long.funding_total + position.short.funding_total
-    basis_pnl = qty * (long_price - position.long.entry_price + position.short.entry_price - short_price)
-    exit_fees = qty * (long_price * current.long.taker_bps + short_price * current.short.taker_bps) / BPS
-    return funding + basis_pnl - position.entry_fees - exit_fees
 
 
 def funding_alternative(position, markets, books, pairs, now):
@@ -40,6 +24,8 @@ def funding_alternative(position, markets, books, pairs, now):
             continue
         if not (_market_is_fresh(pair.long, now) and _market_is_fresh(pair.short, now)):
             continue
+        quote = paper_closing_quote(position, markets, books, now)
+        complete_funding = not (position.long.missed_events or position.short.missed_events)
         return {
             "type": EVENT_TYPE,
             "held_asset": position.asset,
@@ -51,7 +37,7 @@ def funding_alternative(position, markets, books, pairs, now):
             "alternative_short": pair.short.venue,
             "alternative_bps_per_hour": pair.spread_bps,
             "advantage_bps_per_hour": pair.spread_bps - current.spread_bps,
-            "held_close_pnl_usd": _estimated_close_pnl(position, current, books, now),
+            "held_close_pnl_usd": quote.net_pnl if quote and quote.full_depth and complete_funding else None,
         }
     return None
 
