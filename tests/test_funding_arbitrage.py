@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from monte.funding_arbitrage.__main__ import encode, init_state, main, restore_funding_history, tick
+from monte.funding_arbitrage.entry_history import record_entry_sample
 from monte.funding_arbitrage.markets import HOUR, Book, Market, _lighter, _risex, order_book
 from monte.funding_arbitrage.observations import EVENT_TYPE, read_observations
 from monte.funding_arbitrage.strategy import PaperRisk, Position, Settings, candidates, paper_tick, rank_assets
@@ -66,6 +67,43 @@ class FundingArbitrageTests(unittest.TestCase):
         self.assertEqual((buy["price"], sell["price"]), (D("100.01"), D("99.99")))
         self.assertTrue(all(order["order_type"] == "limit" and order["time_in_force"] == "IOC"
                             and order["quantity"] == position.quantity for order in (buy, sell)))
+
+    def test_entry_waits_for_a_complete_24h_average_and_uses_it_over_spot(self):
+        settings = replace(SETTINGS, entry_funding_window_hours=24)
+        now = 100 * HOUR
+        long = replace(self.long, rate=D("0.0007"), observed=now, settlement=now + HOUR)
+        short = replace(self.short, rate=D("-0.0008"), observed=now, settlement=now + HOUR)
+        historical = [replace(long, rate=D("-0.0004")), replace(short, rate=D("0.0006"))]
+        with TemporaryDirectory() as directory, ThreadPoolExecutor() as executor:
+            db = init_state(Path(directory) / "paper.sqlite")
+            self.addCleanup(db.close)
+            with (patch("monte.funding_arbitrage.__main__.time.time", return_value=now),
+                  patch("monte.funding_arbitrage.__main__.markets_for", side_effect=lambda venue:
+                        [m for m in (long, short) if m.venue == venue]),
+                  patch("monte.funding_arbitrage.__main__.order_book", return_value=book(observed=now))
+                  as order_book_mock):
+                report = tick(executor, (long.venue, short.venue), settings, db)
+                self.assertEqual(report["paper_entry_funding"]["status"], "waiting_for_history")
+                order_book_mock.assert_not_called()
+                with db:
+                    for observed in range(now - 24 * HOUR, now, 120):
+                        if observed == now - HOUR:
+                            continue
+                        sample = [replace(m, observed=observed) for m in historical]
+                        record_entry_sample(db, rank_assets(sample), observed, 24)
+                report = tick(executor, (long.venue, short.venue), settings, db)
+                self.assertEqual(report["paper_entry_funding"]["status"], "waiting_for_history")
+                order_book_mock.assert_not_called()
+                with db:
+                    sample = [replace(m, observed=now - HOUR) for m in historical]
+                    record_entry_sample(db, rank_assets(sample), now - HOUR, 24)
+                report = tick(executor, (long.venue, short.venue), settings, db)
+            event, = report["paper_events"]
+            self.assertEqual(event["type"], "paper_open")
+            self.assertEqual(event["entry_funding_window_hours"], 24)
+            self.assertEqual(event["hourly_spread_bps"], D(10))
+            self.assertEqual(event["spot_hourly_spread_bps"], D(-15))
+            self.assertEqual([order["venue"] for order in event["orders"]], [long.venue, short.venue])
 
     def test_uses_twenty_bps_for_midpoints_and_adverse_limit_prices(self):
         cases = [

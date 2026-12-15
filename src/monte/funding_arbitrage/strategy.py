@@ -20,10 +20,16 @@ ENTRY_BUFFER = 15
 class Candidate:
     long: Market
     short: Market
+    average_rates: tuple[Decimal, Decimal] | None = None
 
     @property
     def spread_bps(self):
-        return (self.short.hourly_rate - self.long.hourly_rate) * BPS
+        long_rate, short_rate = self.hourly_rates
+        return (short_rate - long_rate) * BPS
+
+    @property
+    def hourly_rates(self):
+        return self.average_rates or (self.long.hourly_rate, self.short.hourly_rate)
 
 
 def rank_assets(markets):
@@ -41,12 +47,19 @@ def rank_assets(markets):
     return sorted(rows, key=lambda row: (-row[1], row[0]))[:TOP_ASSETS]
 
 
-def candidates(ranked, min_spread_bps):
-    return sorted(
-        (pair for _, _, markets in ranked for long, short in permutations(markets, 2)
-         if (pair := Candidate(long, short)).spread_bps > min_spread_bps),
-        key=lambda pair: (-pair.spread_bps, pair.long.asset, pair.long.venue, pair.short.venue),
-    )
+def candidates(ranked, min_spread_bps, average_rates=None):
+    pairs = []
+    for _, _, markets in ranked:
+        for long, short in permutations(markets, 2):
+            if average_rates is None:
+                pair = Candidate(long, short)
+            elif long.key in average_rates and short.key in average_rates:
+                pair = Candidate(long, short, (average_rates[long.key], average_rates[short.key]))
+            else:
+                continue
+            if pair.spread_bps > min_spread_bps:
+                pairs.append(pair)
+    return sorted(pairs, key=lambda pair: (-pair.spread_bps, pair.long.asset, pair.long.venue, pair.short.venue))
 
 
 @dataclass(frozen=True)
@@ -169,6 +182,7 @@ class Settings:
     min_funding_events: int = 1
     funding_window_hours: int = 24
     risk: PaperRisk = PaperRisk()
+    entry_funding_window_hours: int = 0
 
 
 def _spread_bps(price_a, price_b):
@@ -224,8 +238,9 @@ def paper_closing_quote(position, markets, books, now):
     return ClosingQuote((sell, buy), price_pnl, funding, fees, qty <= min(a.bid_size, b.ask_size))
 
 
-def _hourly_carry(long, short, quantity):
-    return quantity * (short.hourly_rate * short.funding_price - long.hourly_rate * long.funding_price)
+def _hourly_carry(long, short, quantity, rates=None):
+    long_rate, short_rate = rates or (long.hourly_rate, short.hourly_rate)
+    return quantity * (short_rate * short.funding_price - long_rate * long.funding_price)
 
 
 def rolling_funding(position, markets, settings, now):
@@ -295,7 +310,7 @@ def _entry(pair, books, settings, now, *, rejections=None):
     entry_fees = buy.fee + sell.fee
     exit_fees = _limit(long, "sell", a.bid, qty).fee + _limit(short, "buy", b.ask, qty).fee
     current_round_trip = qty * (a.ask - a.bid + b.ask - b.bid) + entry_fees + exit_fees
-    hourly_cashflow = _hourly_carry(long, short, qty)
+    hourly_cashflow = _hourly_carry(long, short, qty, pair.hourly_rates)
     projected_funding = hourly_cashflow * settings.expected_hold_hours
     if projected_funding <= current_round_trip:
         return reject(
@@ -322,9 +337,13 @@ def paper_tick(
                 result = _entry(pair, books, settings, now, rejections=events if record_entry_rejections else None)
                 if result is not None:
                     position, orders = result
-                    events.append({"type": "paper_open", "asset": position.asset,
-                                   "hourly_spread_bps": pair.spread_bps, "orders": [asdict(o) for o in orders],
-                                   "risk": asdict(position.risk), "initial_margin_usd": position.initial_margin})
+                    event = {"type": "paper_open", "asset": position.asset,
+                             "hourly_spread_bps": pair.spread_bps, "orders": [asdict(o) for o in orders],
+                             "risk": asdict(position.risk), "initial_margin_usd": position.initial_margin}
+                    if pair.average_rates is not None:
+                        event["entry_funding_window_hours"] = settings.entry_funding_window_hours
+                        event["spot_hourly_spread_bps"] = Candidate(pair.long, pair.short).spread_bps
+                    events.append(event)
                     return position, events
         return None, events
 

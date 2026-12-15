@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import time
 
+from .entry_history import average_entry_rates, record_entry_sample
 from .markets import HOUR, VENUES, decimal, markets_for, order_book
 from .observations import funding_alternative, read_observations
 from .strategy import (
@@ -94,10 +95,29 @@ def tick(executor, venues, settings, database):
         position = Position.from_dict(json.loads(row[0])) if row else None
         if position and any(leg.venue not in venues for leg in (position.long, position.short)):
             raise ValueError("selected venues must include both venues of the open paper position")
+        entry_pairs = pairs
+        window = settings.entry_funding_window_hours
+        if window:
+            report["paper_entry_funding"] = {"window_hours": window, "status": "venue_feed_error"}
+            if not errors:
+                sampled_at = time.time()
+                cutoff = record_entry_sample(database, ranked, sampled_at, window)
+                status = "collecting_while_open"
+                if not position:
+                    averages = average_entry_rates(database, cutoff, sampled_at)
+                    entry_pairs = candidates(ranked, settings.min_hourly_bps, averages)
+                    complete_pair = any(sum(market.key in averages for market in instruments) >= 2
+                                        for _, _, instruments in ranked)
+                    if not complete_pair:
+                        status = "waiting_for_history"
+                    else:
+                        status = "scanning" if entry_pairs else "no_qualifying_spread"
+                    report["paper_entry_funding"]["eligible_pairs"] = len(entry_pairs)
+                report["paper_entry_funding"]["status"] = status
         if position:
             needed = {leg.key for leg in (position.long, position.short)}
         elif not errors:
-            needed = {market.key for pair in pairs for market in (pair.long, pair.short)}
+            needed = {market.key for pair in entry_pairs for market in (pair.long, pair.short)}
         else:
             needed = set()
         books, book_errors = collect(executor, order_book, {key: markets[key] for key in needed & markets.keys()})
@@ -105,7 +125,7 @@ def tick(executor, venues, settings, database):
         if position and position.opened_at is None:
             restore_funding_history(database, position, now - settings.funding_window_hours * HOUR)
         position, events = paper_tick(
-            position, markets, books, pairs, settings, now, allow_entry=not errors, record_entry_rejections=True,
+            position, markets, books, entry_pairs, settings, now, allow_entry=not errors, record_entry_rejections=True,
         )
         if row is None and errors:
             events.append({"type": "paper_entry_scan_blocked", "reason": "venue_feed_error", "venue_errors": errors})
@@ -170,6 +190,8 @@ def main(argv=None):
                         help="Hours used for the entry cost-recovery estimate.")
     parser.add_argument("--funding-window-hours", type=int, default=24,
                         help="Hours of modeled funding required before evaluating a carry-based exit.")
+    parser.add_argument("--entry-funding-window-hours", type=int, default=0,
+                        help="Require this many hours of funding snapshots before opening a paper position.")
     parser.add_argument("--min-funding-events", type=int, default=1, help="Minimum modeled settlements on each leg.")
     args = parser.parse_args(argv)
     if args.review:
@@ -192,6 +214,8 @@ def main(argv=None):
         parser.error("--paper requires a positive --notional")
     if args.notional is not None and not args.paper:
         parser.error("--notional requires --paper")
+    if args.entry_funding_window_hours < 0 or (args.entry_funding_window_hours and not args.paper):
+        parser.error("--entry-funding-window-hours must be nonnegative and requires --paper when set")
     if (args.poll_seconds < 10 or args.expected_hold_hours <= 0 or args.min_funding_events < 1
             or args.funding_window_hours < 1 or args.min_hourly_bps < 0 or args.exit_hourly_bps > args.min_hourly_bps):
         parser.error("invalid polling, funding threshold, or holding settings")
@@ -201,7 +225,8 @@ def main(argv=None):
     if risk != PaperRisk() and not args.paper:
         parser.error("leverage and combined P&L exits require --paper")
     settings = Settings(args.notional or Decimal(0), args.min_hourly_bps, args.exit_hourly_bps,
-                        args.expected_hold_hours, args.min_funding_events, args.funding_window_hours, risk)
+                        args.expected_hold_hours, args.min_funding_events, args.funding_window_hours,
+                        risk, entry_funding_window_hours=args.entry_funding_window_hours)
     database = None
     refresh_screen = (
         not args.json and not args.once and sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
