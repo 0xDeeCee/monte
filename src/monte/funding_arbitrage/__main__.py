@@ -12,10 +12,13 @@ import sys
 import time
 
 from .entry_history import average_entry_rates, record_entry_sample
+from .funding_ledger import EXCHANGE_SETTLEMENT_VENUES, apply_leg_settlements, fetch_leg_settlements
 from .markets import HOUR, VENUES, decimal, markets_for, order_book
 from .observations import funding_alternative, read_observations
+from .settled_history import SettledEntryHistory
 from .strategy import (
-    BPS, PaperRisk, Position, Settings, candidates, paper_closing_quote, paper_tick, rank_assets, rolling_funding,
+    BPS, TOP_ASSETS, PaperRisk, Position, Settings, candidates, paper_closing_quote, paper_tick, rank_assets,
+    rolling_funding,
 )
 from .terminal import render_observations, render_report
 
@@ -66,10 +69,10 @@ def restore_funding_history(database, position, cutoff):
             leg.recent_funding[event["settlement"]] = decimal(event["estimated_cashflow_usd"])
 
 
-def tick(executor, venues, settings, database):
+def tick(executor, venues, settings, database, *, settled_history=None):
     snapshots, errors = collect(executor, markets_for, {venue: venue for venue in venues})
     markets = {market.key: market for rows in snapshots.values() for market in rows}
-    ranked = rank_assets(markets.values())
+    ranked = rank_assets(markets.values(), settings.top_assets)
     pairs = candidates(ranked, settings.min_hourly_bps)
     report = {
         "venue_market_counts": {venue: len(snapshots.get(venue, ())) for venue in venues},
@@ -98,17 +101,25 @@ def tick(executor, venues, settings, database):
         entry_pairs = pairs
         window = settings.entry_funding_window_hours
         if window:
-            report["paper_entry_funding"] = {"window_hours": window, "status": "venue_feed_error"}
+            report["paper_entry_funding"] = {
+                "window_hours": window, "ranked_assets": len(ranked), "status": "venue_feed_error",
+            }
             if not errors:
                 sampled_at = time.time()
                 cutoff = record_entry_sample(database, ranked, sampled_at, window)
                 status = "collecting_while_open"
                 if not position:
-                    averages = average_entry_rates(database, cutoff, sampled_at)
+                    if settled_history is None:
+                        averages = average_entry_rates(database, cutoff, sampled_at)
+                    else:
+                        averages, history_status = settled_history.update(executor, ranked, sampled_at, window)
+                        report["paper_entry_funding"].update(history_status)
                     entry_pairs = candidates(ranked, settings.min_hourly_bps, averages)
                     complete_pair = any(sum(market.key in averages for market in instruments) >= 2
                                         for _, _, instruments in ranked)
-                    if not complete_pair:
+                    if settled_history is not None and history_status["remaining_markets"]:
+                        status = "fetching_settlements"
+                    elif not complete_pair:
                         status = "waiting_for_history"
                     else:
                         status = "scanning" if entry_pairs else "no_qualifying_spread"
@@ -120,13 +131,35 @@ def tick(executor, venues, settings, database):
             needed = {market.key for pair in entry_pairs for market in (pair.long, pair.short)}
         else:
             needed = set()
-        books, book_errors = collect(executor, order_book, {key: markets[key] for key in needed & markets.keys()})
         now = time.time()
         if position and position.opened_at is None:
             restore_funding_history(database, position, now - settings.funding_window_hours * HOUR)
+        exchange_funding_venues = EXCHANGE_SETTLEMENT_VENUES if settled_history is not None else ()
+        funding_events, funding_errors = [], {}
+        if position and position.opened_at is not None and exchange_funding_venues:
+            legs = {leg.key: (leg, sign) for leg, sign in ((position.long, -1), (position.short, 1))
+                    if leg.venue in exchange_funding_venues}
+            settlements, funding_errors = collect(
+                executor, lambda leg: fetch_leg_settlements(leg, position.opened_at, now, markets.get(leg.key)),
+                {key: leg for key, (leg, _) in legs.items()},
+            )
+            for key, periods in settlements.items():
+                leg, sign = legs[key]
+                try:
+                    funding_events.extend(apply_leg_settlements(database, position, leg, sign, periods))
+                except ValueError as error:
+                    funding_errors[key] = str(error)
+        books, book_errors = collect(executor, order_book, {key: markets[key] for key in needed & markets.keys()})
+        now = time.time()
         position, events = paper_tick(
             position, markets, books, entry_pairs, settings, now, allow_entry=not errors, record_entry_rejections=True,
+            exchange_funding_venues=exchange_funding_venues,
         )
+        events = funding_events + events
+        if settled_history is not None:
+            for event in events:
+                if event["type"] == "paper_open":
+                    event["entry_funding_source"] = "settlements"
         if row is None and errors:
             events.append({"type": "paper_entry_scan_blocked", "reason": "venue_feed_error", "venue_errors": errors})
         if row is not None and position is not None and not errors:
@@ -147,6 +180,8 @@ def tick(executor, venues, settings, database):
             "estimated_close_pnl_usd": quote.net_pnl if quote and quote.full_depth else None,
             "return_on_margin_pct": quote.net_pnl * 100 / position.initial_margin if quote and quote.full_depth else None,
         }
+        if exchange_funding_venues and quote and quote.full_depth:
+            risk_status.update(basis_pnl_usd=quote.price_pnl, funding_usd=quote.funding, fees_usd=quote.fees)
     report.update(
         paper_events=events,
         paper_risk=risk_status,
@@ -155,6 +190,8 @@ def tick(executor, venues, settings, database):
         funding_window_hours=settings.funding_window_hours,
         funding_window_usd=rolling_funding(position, markets, settings, now) if position else None,
     )
+    if exchange_funding_venues:
+        report["funding_settlement_errors"] = {":".join(key): error for key, error in funding_errors.items()}
     return report
 
 
@@ -192,6 +229,10 @@ def main(argv=None):
                         help="Hours of modeled funding required before evaluating a carry-based exit.")
     parser.add_argument("--entry-funding-window-hours", type=int, default=0,
                         help="Require this many hours of funding snapshots before opening a paper position.")
+    parser.add_argument("--settled-entry-funding", action="store_true",
+                        help="Use exchange funding history for entry and for RISEx and Lighter paper cash flows.")
+    parser.add_argument("--top-assets", type=int, default=TOP_ASSETS,
+                        help="Maximum number of cross-listed assets to rank by open interest.")
     parser.add_argument("--min-funding-events", type=int, default=1, help="Minimum modeled settlements on each leg.")
     args = parser.parse_args(argv)
     if args.review:
@@ -216,6 +257,10 @@ def main(argv=None):
         parser.error("--notional requires --paper")
     if args.entry_funding_window_hours < 0 or (args.entry_funding_window_hours and not args.paper):
         parser.error("--entry-funding-window-hours must be nonnegative and requires --paper when set")
+    if args.settled_entry_funding and not args.entry_funding_window_hours:
+        parser.error("--settled-entry-funding requires --entry-funding-window-hours")
+    if args.top_assets < 1:
+        parser.error("--top-assets must be positive")
     if (args.poll_seconds < 10 or args.expected_hold_hours <= 0 or args.min_funding_events < 1
             or args.funding_window_hours < 1 or args.min_hourly_bps < 0 or args.exit_hourly_bps > args.min_hourly_bps):
         parser.error("invalid polling, funding threshold, or holding settings")
@@ -226,8 +271,9 @@ def main(argv=None):
         parser.error("leverage and combined P&L exits require --paper")
     settings = Settings(args.notional or Decimal(0), args.min_hourly_bps, args.exit_hourly_bps,
                         args.expected_hold_hours, args.min_funding_events, args.funding_window_hours,
-                        risk, entry_funding_window_hours=args.entry_funding_window_hours)
+                        risk, entry_funding_window_hours=args.entry_funding_window_hours, top_assets=args.top_assets)
     database = None
+    settled_history = SettledEntryHistory() if args.settled_entry_funding else None
     refresh_screen = (
         not args.json and not args.once and sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
     )
@@ -238,7 +284,7 @@ def main(argv=None):
         with ThreadPoolExecutor(max_workers=8) as executor:
             while True:
                 start = time.monotonic()
-                report = tick(executor, venues, settings, database)
+                report = tick(executor, venues, settings, database, settled_history=settled_history)
                 output = encode(report) if args.json else render_report(report)
                 print(prefix + output, flush=True)
                 if args.once:

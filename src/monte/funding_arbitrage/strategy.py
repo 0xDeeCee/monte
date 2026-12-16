@@ -32,7 +32,7 @@ class Candidate:
         return self.average_rates or (self.long.hourly_rate, self.short.hourly_rate)
 
 
-def rank_assets(markets):
+def rank_assets(markets, limit=TOP_ASSETS):
     by_asset = defaultdict(dict)
     for market in markets:
         if not market.can_open:
@@ -44,7 +44,7 @@ def rank_assets(markets):
         (asset, sum(market.oi_usd for market in venues.values()), tuple(venues.values()))
         for asset, venues in by_asset.items() if len(venues) >= 2
     ]
-    return sorted(rows, key=lambda row: (-row[1], row[0]))[:TOP_ASSETS]
+    return sorted(rows, key=lambda row: (-row[1], row[0]))[:limit]
 
 
 def candidates(ranked, min_spread_bps, average_rates=None):
@@ -87,6 +87,7 @@ class Leg:
     funding_total: Decimal = Decimal(0)
     missed_events: int = 0
     recent_funding: dict[int, Decimal] = field(default_factory=dict)
+    confirmed_through: int | None = None
 
     @property
     def key(self):
@@ -183,6 +184,7 @@ class Settings:
     funding_window_hours: int = 24
     risk: PaperRisk = PaperRisk()
     entry_funding_window_hours: int = 0
+    top_assets: int = TOP_ASSETS
 
 
 def _spread_bps(price_a, price_b):
@@ -327,7 +329,7 @@ def _entry(pair, books, settings, now, *, rejections=None):
 
 def paper_tick(
     position, markets, books: dict[tuple[str, str], Book], pairs, settings, now, *,
-    allow_entry, record_entry_rejections=False,
+    allow_entry, record_entry_rejections=False, exchange_funding_venues=(),
 ):
     """Advance one persisted position and return its new state and audit events."""
     if position is None:
@@ -354,9 +356,10 @@ def paper_tick(
         position.opened_at = now
     cutoff = now - settings.funding_window_hours * HOUR
     for leg, market, sign in ((position.long, long, -1), (position.short, short, 1)):
-        event = leg.update_funding(market, now, qty, sign)
-        if event is not None:
-            events.append(event)
+        if leg.venue not in exchange_funding_venues:
+            event = leg.update_funding(market, now, qty, sign)
+            if event is not None:
+                events.append(event)
         leg.recent_funding = {timestamp: amount for timestamp, amount in leg.recent_funding.items()
                               if timestamp > cutoff}
     quote = paper_closing_quote(position, markets, books, now)

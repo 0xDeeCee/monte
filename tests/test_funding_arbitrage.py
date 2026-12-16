@@ -12,8 +12,10 @@ from unittest.mock import patch
 
 from monte.funding_arbitrage.__main__ import encode, init_state, main, restore_funding_history, tick
 from monte.funding_arbitrage.entry_history import record_entry_sample
+from monte.funding_arbitrage.funding_ledger import apply_leg_settlements, fetch_leg_settlements
 from monte.funding_arbitrage.markets import HOUR, Book, Market, _lighter, _risex, order_book
 from monte.funding_arbitrage.observations import EVENT_TYPE, read_observations
+from monte.funding_arbitrage.settled_history import FundingSettlement, average_settled_rate
 from monte.funding_arbitrage.strategy import PaperRisk, Position, Settings, candidates, paper_tick, rank_assets
 from monte.funding_arbitrage.terminal import render_report
 
@@ -104,6 +106,65 @@ class FundingArbitrageTests(unittest.TestCase):
             self.assertEqual(event["hourly_spread_bps"], D(10))
             self.assertEqual(event["spot_hourly_spread_bps"], D(-15))
             self.assertEqual([order["venue"] for order in event["orders"]], [long.venue, short.venue])
+
+    def test_settled_entry_history_normalizes_exchange_rates_and_rejects_missing_hours(self):
+        start = 100 * HOUR
+        end = start + 24 * HOUR
+        closes = list(range(start + HOUR, end + 1, HOUR))
+        hyperliquid = [{"coin": "1", "time": ts * 1000 + 123, "fundingRate": "0.00002"} for ts in closes]
+        risex = {"data": {"market_id": "1", "records": [
+            {"start_time": (ts - HOUR) * 10**9, "end_time": ts * 10**9, "funding_rate": "0.00003",
+             "index_price": "100"}
+            for ts in reversed(closes)
+        ]}}
+        lighter_rows = [{"timestamp": ts, "rate": "0.004", "direction": "short", "value": "0.004"}
+                        for ts in closes]
+        for venue, data, expected in (
+            ("hyperliquid", hyperliquid, D("0.00002")),
+            ("risex", risex, D("0.00003")),
+            ("lighter", {"fundings": lighter_rows}, D("-0.00004")),
+        ):
+            with self.subTest(venue=venue):
+                self.assertEqual(average_settled_rate(market(venue, 0), start, end,
+                                                     request=lambda *_, **__: data), expected)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            average_settled_rate(market("lighter", 0), start, end,
+                                 request=lambda *_, **__: {"fundings": lighter_rows[:5] + lighter_rows[6:]})
+
+    def test_exchange_settlements_replace_estimates_and_resume_without_duplicate_credit(self):
+        position, [opening] = self.open()
+        leg = position.short
+        settled_at = 1120
+        later = settled_at + HOUR
+        period = FundingSettlement(settled_at - HOUR, settled_at, D("0.0002"), D("0.02"))
+        with TemporaryDirectory() as directory:
+            db = init_state(Path(directory) / "paper.sqlite")
+            self.addCleanup(db.close)
+            leg.funding_total = D("-0.50")
+            leg.funding_events = 1
+            leg.recent_funding[settled_at] = D("-0.50")
+            with db:
+                db.execute("INSERT INTO events (timestamp, data) VALUES (?, ?)", (NOW, encode(opening)))
+                db.execute("INSERT INTO events (timestamp, data) VALUES (?, ?)", (settled_at, encode({
+                    "type": "paper_funding", "venue": leg.venue, "market_id": leg.market_id,
+                    "settlement": settled_at, "estimated_cashflow_usd": leg.funding_total,
+                })))
+                reconciliation, = apply_leg_settlements(db, position, leg, 1, [period])
+            self.assertEqual(reconciliation["replaced_estimates"], 1)
+            self.assertEqual(leg.funding_total, position.quantity * D("0.02"))
+            record = json.loads(db.execute("SELECT data FROM events WHERE id=2").fetchone()[0])
+            self.assertEqual(record["funding_source"], "exchange_settlement")
+            self.assertEqual(record["previous_estimated_cashflow_usd"], "-0.50")
+            position = Position.from_dict(json.loads(encode(asdict(position))))
+            leg = position.short
+            new_period = FundingSettlement(settled_at, later, D("-0.0001"), D("-0.01"))
+            with patch("monte.funding_arbitrage.funding_ledger.funding_settlements", return_value=[period, new_period]):
+                periods = fetch_leg_settlements(leg, position.opened_at, later, self.short)
+                event, = apply_leg_settlements(db, position, leg, 1, periods)
+                self.assertEqual(event["settlement"], later)
+                self.assertEqual(leg.funding_events, 2)
+                self.assertEqual(leg.funding_total, position.quantity * D("0.01"))
+                self.assertEqual(fetch_leg_settlements(leg, position.opened_at, later, self.short), [])
 
     def test_uses_twenty_bps_for_midpoints_and_adverse_limit_prices(self):
         cases = [
